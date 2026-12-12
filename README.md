@@ -24,11 +24,10 @@ omp plugin link "$PWD"
 
 The provider checkout itself: apply `patches/plannotator-v0.29.29-omp-plan-review.patch` at commit `0cc668eb`, then `bun install --frozen-lockfile && bun run build:viewer-pin && NODE_ENV=production bun run build:pi`. `install:openui-skill` downloads the official OpenUI skill at its pinned revision into `skills/openui` and copies the build's component reference to `.openui-standard-library.json`; both are git-ignored and only needed for the preview.
 
-Without a matching provider the bridge refuses to open a page it cannot approve through and says so; install the stock extension instead if you only want the review UI:
+Without the patched provider, do not add this bridge: native `/plan-review` opens no page, and the request ends in the 5-second provider warning. The stock extension keeps its own workflow, where `/plannotator-plan-mode` shows the plan in the browser and Approve returns to the terminal:
 
 ```sh
 omp plugin install @plannotator/pi-extension
-omp plugin install github:oOSomnus/omp-plannotator-native
 ```
 
 Start a new omp session or run `/restart` to load both plugins. To update them, run these commands and restart the session:

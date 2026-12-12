@@ -317,14 +317,16 @@ index 000000000..ad93f3856
 +  return result.meta.errors.every((error) => error.severity === 'warning');
 +}
 diff --git a/apps/hook/package.json b/apps/hook/package.json
-index b7e2e48dc..832a4f365 100644
+index b7e2e48dc..04fec5eea 100644
 --- a/apps/hook/package.json
 +++ b/apps/hook/package.json
-@@ -5,7 +5,8 @@
+@@ -4,8 +4,9 @@
+   "version": "0.0.1",
    "type": "module",
    "scripts": {
-     "dev": "vite",
+-    "dev": "vite",
 -    "build": "vite build && cp dist/index.html dist/redline.html && cp ../review/dist/index.html dist/review.html && rm -rf dist/diagram-engine && cp -R ../review/dist/diagram-engine dist/diagram-engine && rm -rf dist/sem-diff && cp -R ../review/dist/sem-diff dist/sem-diff && bun run --cwd ../inbox build && cp ../inbox/dist/index.html dist/inbox.html && bun run --cwd ../inbox build:surface && cp ../inbox/dist/surface.html dist/surface.html",
++    "dev": "bun run build:openui-preview && vite",
 +    "build:openui-preview": "NODE_ENV=production vite build --config vite.openui-preview.config.ts && bun openui-preview/export-reference.ts",
 +    "build": "bun run build:openui-preview && vite build && cp dist/index.html dist/redline.html && cp ../review/dist/index.html dist/review.html && rm -rf dist/diagram-engine && cp -R ../review/dist/diagram-engine dist/diagram-engine && rm -rf dist/sem-diff && cp -R ../review/dist/sem-diff dist/sem-diff && bun run --cwd ../inbox build && cp ../inbox/dist/index.html dist/inbox.html && bun run --cwd ../inbox build:surface && cp ../inbox/dist/surface.html dist/surface.html",
      "serve": "bun run server/index.ts"
@@ -607,10 +609,10 @@ index 611199a63..9b7c61e47 100644
  						requestId: request.requestId,
 diff --git a/apps/pi-extension/server/omp-plan-approval.test.ts b/apps/pi-extension/server/omp-plan-approval.test.ts
 new file mode 100644
-index 000000000..af918a1ab
+index 000000000..22b767f53
 --- /dev/null
 +++ b/apps/pi-extension/server/omp-plan-approval.test.ts
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,306 @@
 +/**
 + * The OMP channel of the Pi plan server (packages/shared/omp-plan-approval.ts):
 + * a review that advertises OMP's choices and roles decides nothing itself — it
@@ -625,7 +627,7 @@ index 000000000..af918a1ab
 + *    page could call it.
 + */
 +import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-+import { mkdtempSync, rmSync } from "node:fs";
++import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 +import { tmpdir } from "node:os";
 +import { join } from "node:path";
 +import { startPlanReviewServer, type PlanServerResult } from "./serverPlan.ts";
@@ -746,6 +748,71 @@ index 000000000..af918a1ab
 +    expect(harness.calls).toEqual([{ selection: { choice: "compact", role: "slow" }, feedback: undefined }]);
 +  });
 +
++  test("a refusal from OMP runs no integration and keeps the review open", async () => {
++    const harness = ompApproval();
++    harness.replies.push({ ok: false, code: "unavailable" });
++    const { server, plan, serverSession } = await open(harness);
++    const vault = join(tempDirs[tempDirs.length - 1]!, "vault");
++    mkdirSync(vault, { recursive: true });
++
++    const refused = await postJson(server.url, "/api/approve", {
++      serverSession,
++      planRevision: plan.planRevision,
++      ompExecution: { choice: "keep", role: "slow" },
++      feedback: "# Plan Feedback\n\nkeep this note\n",
++      planSave: { enabled: false },
++      obsidian: { vaultPath: vault, folder: "", plan: "# Not exported" },
++    });
++
++    expect(refused.status).toBe(409);
++    expect(await codeOf(refused)).toBe("omp_approval_unavailable");
++    expect(harness.calls).toHaveLength(1);
++    // The refused decision never reached the export, so a retry cannot duplicate it.
++    expect(readdirSync(vault)).toEqual([]);
++    const state = await jsonBody(await fetch(`${server.url}/api/plan/revision`));
++    expect(state.decided).toBe(false);
++
++    const accepted = await postJson(server.url, "/api/approve", {
++      serverSession,
++      planRevision: plan.planRevision,
++      ompExecution: { choice: "compact", role: "slow" },
++      planSave: { enabled: false },
++    });
++    expect(accepted.status).toBe(200);
++  });
++
++  test("a plain review keeps its draft when the requested save fails", async () => {
++    const server = await startPlanReviewServer({
++      plan: "# Plan\n\nStep one.\n",
++      htmlContent: MINIMAL_HTML,
++      origin: "pi",
++    });
++    servers.push(server);
++    const page = await jsonBody(await fetch(`${server.url}/api/plan`));
++    if (typeof page.serverSession !== "string") throw new Error("the plan server advertised no serverSession");
++    // A regular file where the save helper wants a directory.
++    const blocker = join(tempDirs[tempDirs.length - 1]!, "blocker");
++    writeFileSync(blocker, "not a directory");
++
++    const failed = await postJson(server.url, "/api/approve", {
++      serverSession: page.serverSession,
++      planRevision: page.planRevision,
++      planSave: { enabled: true, customPath: join(blocker, "nested") },
++    });
++
++    expect(failed.status).toBe(500);
++    expect(await codeOf(failed)).toBe("save_failed");
++    const refusedState = await jsonBody(await fetch(`${server.url}/api/plan/revision`));
++    expect(refusedState.decided).toBe(false);
++
++    const retried = await postJson(server.url, "/api/approve", {
++      serverSession: page.serverSession,
++      planRevision: page.planRevision,
++      planSave: { enabled: false },
++    });
++    expect(retried.status).toBe(200);
++  });
++
 +  test("a refusal from OMP keeps the review open and the notes intact", async () => {
 +    const harness = ompApproval();
 +    harness.replies.push({ ok: false, code: "unavailable" });
@@ -853,7 +920,7 @@ index 000000000..af918a1ab
 +  });
 +});
 diff --git a/apps/pi-extension/server/serverPlan.ts b/apps/pi-extension/server/serverPlan.ts
-index 61c905449..e7e02a60c 100644
+index 61c905449..264860483 100644
 --- a/apps/pi-extension/server/serverPlan.ts
 +++ b/apps/pi-extension/server/serverPlan.ts
 @@ -10,7 +10,19 @@ import { contentHash, deleteDraft, loadDraft } from "../generated/draft.ts";
@@ -1000,13 +1067,17 @@ index 61c905449..e7e02a60c 100644
  			if (decisionSettled) {
  				json(res, { ok: true, duplicate: true });
  				return;
-@@ -756,24 +856,50 @@ export async function startPlanReviewServer(options: {
- 			} catch (err) {
- 				console.error(`[Integration] Error:`, err);
- 			}
+@@ -713,6 +813,34 @@ export async function startPlanReviewServer(options: {
+ 					planSaveEnabled = ps.enabled;
+ 					planSaveCustomPath = ps.customPath;
+ 				}
++			} catch (err) {
++				console.error(`[Integration] Error:`, err);
++			}
 +			// The native decision comes first: once OMP accepted it, nothing below
 +			// may turn the answer into a retryable failure (OMP already moved on),
 +			// so a refusal releases the claim and a throw here is not a decision.
++			let ompAccepted = false;
 +			if (ompApproval !== undefined && ompSelection !== undefined) {
 +				let outcome: OmpApproveResult;
 +				try {
@@ -1023,7 +1094,16 @@ index 61c905449..e7e02a60c 100644
 +					json(res, ompApprovalRefusalBody(outcome.code), ompApprovalRefusalStatus(outcome.code));
 +					return;
 +				}
++				ompAccepted = true;
 +			}
++			// Approval-only integrations run after the native decision: a refusal
++			// must not leave an export behind for a plan OMP never accepted.
++			try {
+ 				// Run note integrations in parallel
+ 				const integrationResults: Record<string, IntegrationResult> = {};
+ 				const integrationPromises: Promise<void>[] = [];
+@@ -758,22 +886,36 @@ export async function startPlanReviewServer(options: {
+ 			}
  			// Save annotations and final snapshot
  			let savedPath: string | undefined;
 -			if (planSaveEnabled) {
@@ -1055,6 +1135,14 @@ index 61c905449..e7e02a60c 100644
 +					feedback,
  				);
 +			} catch (error) {
++				// OMP already accepted, so the answer cannot turn into a retryable
++				// failure; a plain review keeps its draft and can be retried.
++				if (!ompAccepted) {
++					console.error("[Plan Review] Approval save failed:", error);
++					decisionClaimed = false;
++					json(res, { ok: false, code: "save_failed", error: "The plan snapshot could not be saved." }, 500);
++					return;
++				}
 +				console.error("[Plan Review] Approval bookkeeping failed:", error);
  			}
 -			// Archive before the draft delete (#678 ordering, generalized).
@@ -1065,7 +1153,7 @@ index 61c905449..e7e02a60c 100644
  			deleteDraft(draftKey, draftGeneration);
  			planDocumentDrafts?.settle(url.searchParams.get("client"));
  			const effectivePermissionMode = requestedPermissionMode || options.permissionMode;
-@@ -797,6 +923,13 @@ export async function startPlanReviewServer(options: {
+@@ -797,6 +939,13 @@ export async function startPlanReviewServer(options: {
  				json(res, serverSessionMismatchBody(), 409);
  				return;
  			}
@@ -2222,10 +2310,10 @@ index 8006b6ce6..3d98c1e23 100644
                      imageLightboxStepping
 diff --git a/packages/editor/components/OmpExecutionOptions.tsx b/packages/editor/components/OmpExecutionOptions.tsx
 new file mode 100644
-index 000000000..5086ba9f2
+index 000000000..7db4f3aff
 --- /dev/null
 +++ b/packages/editor/components/OmpExecutionOptions.tsx
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,178 @@
 +import {
 +	isOmpExecutionOptions,
 +	type OmpExecutionChoice,
@@ -2357,7 +2445,11 @@ index 000000000..5086ba9f2
 +            Select an execution option
 +          </option>
 +          {options.choices.map((choice) => (
-+            <option key={choice.id} value={choice.id} disabled={choice.disabled}>
++            <option
++              key={choice.id}
++              value={choice.id}
++              disabled={choice.disabled && !(choice.id === 'keep' && options.tiers.length > 0)}
++            >
 +              {choiceLabel(choice, options.tiers)}
 +            </option>
 +          ))}
@@ -2727,7 +2819,7 @@ index 6b5be0e7a..c310c961f 100644
      "./pr-context-live": "./pr-context-live.ts",
      "./pr-artifact-document": "./pr-artifact-document.ts",
 diff --git a/packages/ui/components/Viewer.tsx b/packages/ui/components/Viewer.tsx
-index 447e19700..1ab6aee84 100644
+index 447e19700..830cd4bbd 100644
 --- a/packages/ui/components/Viewer.tsx
 +++ b/packages/ui/components/Viewer.tsx
 @@ -178,6 +178,12 @@ export interface ViewerProps {
@@ -2743,7 +2835,15 @@ index 447e19700..1ab6aee84 100644
    blocks: Block[];
    markdown: string;
    frontmatter?: Frontmatter | null;
-@@ -2438,8 +2444,15 @@ export const Viewer = forwardRef<ViewerHandle, ViewerProps>(({
+@@ -1019,6 +1025,7 @@ const ViewerDocumentHeader: React.FC<ViewerDocumentHeaderProps> = ({
+  */
+ export const Viewer = forwardRef<ViewerHandle, ViewerProps>(({
+   blocks,
++  renderCodePreview,
+   markdown,
+   frontmatter,
+   annotations,
+@@ -2438,8 +2445,15 @@ export const Viewer = forwardRef<ViewerHandle, ViewerProps>(({
                }}
              />
            ) : group.block.type === 'code' ? (
@@ -2760,7 +2860,7 @@ index 447e19700..1ab6aee84 100644
                block={group.block}
                onHover={authoringOff || hostComposes || inputMethod === 'pinpoint' ? undefined : (element) => {
                  // Clear any pending leave timeout
-@@ -2481,6 +2494,7 @@ export const Viewer = forwardRef<ViewerHandle, ViewerProps>(({
+@@ -2481,6 +2495,7 @@ export const Viewer = forwardRef<ViewerHandle, ViewerProps>(({
                  && codeBlockToolbar?.block.id === group.block.id
                }
              />

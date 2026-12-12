@@ -110,6 +110,8 @@ function createHarness(cwd: string) {
 	const session = { id: "session-1" };
 	let pending: PendingReview | undefined;
 	let resolveResult = true;
+	let beforeResolve: (() => void) | undefined;
+	let replyOnStartup = true;
 	let startupResponse: unknown = { status: "handled", result: { status: "pending", reviewId: "browser-1" } };
 	const requests: CapturedRequest[] = [];
 
@@ -143,6 +145,7 @@ function createHarness(cwd: string) {
 		getPendingPlanReview: () => pending,
 		resolvePlanReview: (reviewId, choice, input) => {
 			resolutions.push({ reviewId, choice, ...(input === undefined ? {} : { input }) });
+			beforeResolve?.();
 			return resolveResult;
 		},
 		sessionModes: { getState: () => ({ plan: { status: "inactive" } }) },
@@ -169,7 +172,7 @@ function createHarness(cwd: string) {
 	bus.on("plannotator:request", (data: unknown) => {
 		const request = data as CapturedRequest;
 		requests.push(request);
-		request.respond(startupResponse);
+		if (replyOnStartup) request.respond(startupResponse);
 	});
 
 	const fire = (type: string, event: unknown, context: FakeContext = ctx): unknown[] => {
@@ -231,6 +234,14 @@ function createHarness(cwd: string) {
 		},
 		setResolveResult: (value: boolean) => {
 			resolveResult = value;
+		},
+		/** Run just before the fake OMP answers, to model it changing state as it does. */
+		setBeforeResolve: (run: () => void) => {
+			beforeResolve = run;
+		},
+		/** Answer nothing at all: the bridge's startup timer is the only way out. */
+		setNoReply: () => {
+			replyOnStartup = false;
 		},
 		setStartupResponse: (value: unknown) => {
 			startupResponse = value;
@@ -479,10 +490,11 @@ describe("native plan bridge: approve", () => {
 			harness.setPending("native-1");
 			harness.request("native-1", file, "PLAN");
 			harness.setResolveResult(false);
-			const approve = harness.approval().approve;
-			const outcome = approve({ choice: "compact", role: "slow" });
-			harness.setPending(undefined);
-			expect(await outcome).toEqual({ ok: false, code: "stale" });
+			// OMP drops the review as it refuses: the answer is stale, and a
+			// post-resolution `unavailable` would misreport it as retryable.
+			harness.setBeforeResolve(() => harness.setPending(undefined));
+			expect(await harness.approval().approve({ choice: "compact", role: "slow" })).toEqual({ ok: false, code: "stale" });
+			expect(harness.resolutions).toHaveLength(1);
 		}
 	});
 
@@ -523,17 +535,43 @@ describe("native plan bridge: approve", () => {
 				expect(hasWarning(harness)).toBe(true);
 			}
 
-			const { dir, file } = await makePlan();
-			const harness = createHarness(dir);
-			harness.setPending("native-1");
-			harness.setStartupResponse(undefined);
-			harness.request("native-1", file, "PLAN");
-			expect(harness.timers).toHaveLength(1);
-			harness.timers[0]!.fire();
-			expect(harness.resolutions).toEqual([]);
-			expect(harness.notifications.at(-1)?.message).toContain(
-				"This browser approval requires the matching OMP-enabled Plannotator provider.",
-			);
+			// A provider that never answers: the startup timer is the only way out.
+			{
+				const { dir, file } = await makePlan();
+				const harness = createHarness(dir);
+				harness.setPending("native-1");
+				harness.setNoReply();
+				harness.request("native-1", file, "PLAN");
+				expect(harness.timers).toHaveLength(1);
+				expect(harness.timers[0]!.cleared).toBe(false);
+				harness.timers[0]!.fire();
+				const warning = harness.notifications.at(-1)?.message ?? "";
+				expect(warning).toContain("(timeout)");
+				expect(warning).toContain("This browser approval requires the matching OMP-enabled Plannotator provider.");
+				// A late acknowledgement arrives after the bridge gave up.
+				harness.requests[0]!.respond({ status: "handled", result: { status: "pending", reviewId: "browser-1" } });
+				expect(await harness.approval().approve({ choice: "compact", role: "slow" })).toEqual({
+					ok: false,
+					code: "stale",
+				});
+				expect(harness.resolutions).toEqual([]);
+			}
+
+			// A reply that is no answer at all cancels the wait instead of timing out.
+			{
+				const { dir, file } = await makePlan();
+				const harness = createHarness(dir);
+				harness.setPending("native-1");
+				harness.setStartupResponse(undefined);
+				harness.request("native-1", file, "PLAN");
+				expect(harness.timers).toHaveLength(1);
+				expect(harness.timers[0]!.cleared).toBe(true);
+				harness.timers[0]!.fire();
+				expect(harness.resolutions).toEqual([]);
+				expect(harness.notifications.at(-1)?.message).toContain(
+					"This browser approval requires the matching OMP-enabled Plannotator provider.",
+				);
+			}
 		})();
 	});
 });
