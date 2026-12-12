@@ -299,6 +299,33 @@ describe("native plan bridge", () => {
 		expect(harness.resolutions).toEqual([]);
 	});
 
+	test.each([
+		["approval", true],
+		["rejection", false],
+	] as const)("ignores a late browser %s after a native decision", async (_decision, approved) => {
+		const { dir, file } = await makePlan();
+		const harness = createHarness(dir);
+		harness.setPending("native-1");
+		answerWith(harness, () => ({ status: "handled", result: { status: "pending", reviewId: "browser-1" } }));
+		harness.request("native-1", file, "PLAN");
+
+		harness.setPending(undefined);
+		harness.fire("plan_review_resolved", {
+			type: "plan_review_resolved",
+			reviewId: "native-1",
+			sessionId: harness.session.id,
+			choice: "execute",
+			by: "local",
+		});
+		// An unexpected approval attempt warns synchronously before reading the plan.
+		harness.setProtocolOptions(undefined);
+		harness.result("browser-1", approved, "late browser feedback");
+
+		expect(harness.resolutions).toEqual([]);
+		expect(harness.messages).toEqual([]);
+		expect(harness.notifications).toEqual([]);
+	});
+
 	test("does not approve when the native review closes or is replaced while the plan is read", async () => {
 		{
 			const { dir, file } = await makePlan();
