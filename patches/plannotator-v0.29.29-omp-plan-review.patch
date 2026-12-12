@@ -609,10 +609,10 @@ index 611199a63..9b7c61e47 100644
  						requestId: request.requestId,
 diff --git a/apps/pi-extension/server/omp-plan-approval.test.ts b/apps/pi-extension/server/omp-plan-approval.test.ts
 new file mode 100644
-index 000000000..22b767f53
+index 000000000..c574df1b4
 --- /dev/null
 +++ b/apps/pi-extension/server/omp-plan-approval.test.ts
-@@ -0,0 +1,306 @@
+@@ -0,0 +1,314 @@
 +/**
 + * The OMP channel of the Pi plan server (packages/shared/omp-plan-approval.ts):
 + * a review that advertises OMP's choices and roles decides nothing itself — it
@@ -793,15 +793,21 @@ index 000000000..22b767f53
 +    // A regular file where the save helper wants a directory.
 +    const blocker = join(tempDirs[tempDirs.length - 1]!, "blocker");
 +    writeFileSync(blocker, "not a directory");
++    const vault = join(tempDirs[tempDirs.length - 1]!, "vault");
++    mkdirSync(vault, { recursive: true });
++    const obsidian = { vaultPath: vault, folder: "notes", plan: "# Exported once\n" };
 +
 +    const failed = await postJson(server.url, "/api/approve", {
 +      serverSession: page.serverSession,
 +      planRevision: page.planRevision,
 +      planSave: { enabled: true, customPath: join(blocker, "nested") },
++      obsidian,
 +    });
 +
 +    expect(failed.status).toBe(500);
 +    expect(await codeOf(failed)).toBe("save_failed");
++    // The save runs before the exports: a retry must not create a second note.
++    expect(readdirSync(vault)).toEqual([]);
 +    const refusedState = await jsonBody(await fetch(`${server.url}/api/plan/revision`));
 +    expect(refusedState.decided).toBe(false);
 +
@@ -809,8 +815,10 @@ index 000000000..22b767f53
 +      serverSession: page.serverSession,
 +      planRevision: page.planRevision,
 +      planSave: { enabled: false },
++      obsidian,
 +    });
 +    expect(retried.status).toBe(200);
++    expect(readdirSync(join(vault, "notes"))).toHaveLength(1);
 +  });
 +
 +  test("a refusal from OMP keeps the review open and the notes intact", async () => {
@@ -920,7 +928,7 @@ index 000000000..22b767f53
 +  });
 +});
 diff --git a/apps/pi-extension/server/serverPlan.ts b/apps/pi-extension/server/serverPlan.ts
-index 61c905449..264860483 100644
+index 61c905449..cd3831db1 100644
 --- a/apps/pi-extension/server/serverPlan.ts
 +++ b/apps/pi-extension/server/serverPlan.ts
 @@ -10,7 +10,19 @@ import { contentHash, deleteDraft, loadDraft } from "../generated/draft.ts";
@@ -1067,7 +1075,7 @@ index 61c905449..264860483 100644
  			if (decisionSettled) {
  				json(res, { ok: true, duplicate: true });
  				return;
-@@ -713,6 +813,34 @@ export async function startPlanReviewServer(options: {
+@@ -713,6 +813,71 @@ export async function startPlanReviewServer(options: {
  					planSaveEnabled = ps.enabled;
  					planSaveCustomPath = ps.customPath;
  				}
@@ -1096,27 +1104,14 @@ index 61c905449..264860483 100644
 +				}
 +				ompAccepted = true;
 +			}
-+			// Approval-only integrations run after the native decision: a refusal
-+			// must not leave an export behind for a plan OMP never accepted.
-+			try {
- 				// Run note integrations in parallel
- 				const integrationResults: Record<string, IntegrationResult> = {};
- 				const integrationPromises: Promise<void>[] = [];
-@@ -758,22 +886,36 @@ export async function startPlanReviewServer(options: {
- 			}
- 			// Save annotations and final snapshot
- 			let savedPath: string | undefined;
--			if (planSaveEnabled) {
--				const annotations = feedback || "";
--				if (annotations) saveAnnotations(slug, annotations, planSaveCustomPath);
--				savedPath = saveFinalSnapshot(
--					slug,
--					"approved",
--					currentPlan,
--					annotations,
--					planSaveCustomPath,
-+			// Bookkeeping after an accepted decision is best effort: a disk or
-+			// archive failure is logged, never reported as a refused approval.
++			// Save annotations and final snapshot before any approval-only
++			// integration. A plain review whose save fails answers `save_failed`
++			// and stays retryable from the page; running the exports first would
++			// duplicate each of them (Notion creates a page per call) on that
++			// retry. After OMP accepted, nothing below may turn the answer into a
++			// retryable failure (OMP already moved on), so the save is best effort
++			// there and a throw is logged.
++			let savedPath: string | undefined;
 +			try {
 +				if (planSaveEnabled) {
 +					const annotations = feedback || "";
@@ -1133,7 +1128,7 @@ index 61c905449..264860483 100644
 +				archivePlanDecision(
 +					typeof feedback === "string" && feedback.trim() ? "approved-with-notes" : "approved",
 +					feedback,
- 				);
++				);
 +			} catch (error) {
 +				// OMP already accepted, so the answer cannot turn into a retryable
 +				// failure; a plain review keeps its draft and can be retried.
@@ -1144,7 +1139,31 @@ index 61c905449..264860483 100644
 +					return;
 +				}
 +				console.error("[Plan Review] Approval bookkeeping failed:", error);
++			}
++			// Approval-only integrations run after the native decision and after
++			// the required save: a refusal or a failed save must not leave an
++			// export behind that the page's retry would create again.
++			try {
+ 				// Run note integrations in parallel
+ 				const integrationResults: Record<string, IntegrationResult> = {};
+ 				const integrationPromises: Promise<void>[] = [];
+@@ -756,24 +921,6 @@ export async function startPlanReviewServer(options: {
+ 			} catch (err) {
+ 				console.error(`[Integration] Error:`, err);
  			}
+-			// Save annotations and final snapshot
+-			let savedPath: string | undefined;
+-			if (planSaveEnabled) {
+-				const annotations = feedback || "";
+-				if (annotations) saveAnnotations(slug, annotations, planSaveCustomPath);
+-				savedPath = saveFinalSnapshot(
+-					slug,
+-					"approved",
+-					currentPlan,
+-					annotations,
+-					planSaveCustomPath,
+-				);
+-			}
 -			// Archive before the draft delete (#678 ordering, generalized).
 -			archivePlanDecision(
 -				typeof feedback === "string" && feedback.trim() ? "approved-with-notes" : "approved",
@@ -1153,7 +1172,7 @@ index 61c905449..264860483 100644
  			deleteDraft(draftKey, draftGeneration);
  			planDocumentDrafts?.settle(url.searchParams.get("client"));
  			const effectivePermissionMode = requestedPermissionMode || options.permissionMode;
-@@ -797,6 +939,13 @@ export async function startPlanReviewServer(options: {
+@@ -797,6 +944,13 @@ export async function startPlanReviewServer(options: {
  				json(res, serverSessionMismatchBody(), 409);
  				return;
  			}
@@ -2099,8 +2118,273 @@ index 00d371303..fcf094329 100644
      "rimraf/glob/minimatch/brace-expansion/balanced-match": ["balanced-match@1.0.2", "", {}, "sha512-3oSeUO0TMV67hN1AmbXsK4yaqU7tjiHlbxRDZOpH0KW9+CeX4bRAaX0Anxt0tx2MrpRpWwQaPwIlISEJhYU5Pw=="],
    }
  }
+diff --git a/packages/editor/App.ompReview.test.tsx b/packages/editor/App.ompReview.test.tsx
+new file mode 100644
+index 000000000..e386ec2c5
+--- /dev/null
++++ b/packages/editor/App.ompReview.test.tsx
+@@ -0,0 +1,259 @@
++/**
++ * The browser half of the OMP native channel (DOM_TESTS=1).
++ *
++ * Regressions each test guards:
++ *  - Opening a review must not export to a notes app before OMP accepted the
++ *    decision: with Notion auto-save on, arrival used to create a page for a
++ *    plan the reviewer had not approved yet. The export now rides the
++ *    approval, which the plan server runs only after OMP accepted.
++ *  - The OpenUI preview belongs to the root plan: a linked document sharing
++ *    the viewer must keep its plain, commentable source, so an `openui` fence
++ *    in a linked file never mounts a preview.
++ */
++import { afterAll, afterEach, describe, expect, test } from "bun:test";
++import React, { act } from "react";
++import { createRoot, type Root } from "react-dom/client";
++import {
++  resetStorageBackend,
++  setStorageBackend,
++  type StorageBackend,
++} from "@plannotator/ui/utils/storage";
++
++const hasDom = typeof document !== "undefined";
++
++if (hasDom) {
++  document.cookie = "plannotator-look-feel-announcement-seen=2; path=/";
++  document.cookie = "plannotator-announce-tui-herdr-seen=1; path=/";
++  document.cookie = "plannotator-announce-inbox-seen=1; path=/";
++  document.cookie = "plannotator-vim-mode-announcement-seen=2; path=/";
++  document.cookie = "plannotator-plan-ai-announcement-seen=1; path=/";
++}
++
++const appModule = hasDom ? await import("./App") : null;
++const App = appModule?.default as typeof import("./App")["default"];
++const originalFetch = globalThis.fetch;
++const originalEventSource = globalThis.EventSource;
++
++const memory = new Map<string, string>();
++const memoryBackend: StorageBackend = {
++  getItem: (key) => memory.get(key) ?? null,
++  setItem: (key, value) => void memory.set(key, value),
++  removeItem: (key) => void memory.delete(key),
++};
++
++const NOTION_PAGE_ID = "01234567-89ab-cdef-0123-456789abcdef";
++
++function seedStorage(): void {
++  memory.set("plannotator-look-feel-announcement-seen", "2");
++  memory.set("plannotator-announce-tui-herdr-seen", "1");
++  memory.set("plannotator-announce-inbox-seen", "1");
++  memory.set("plannotator-vim-mode-announcement-seen", "2");
++  memory.set("plannotator-plan-ai-announcement-seen", "1");
++  memory.set("plannotator-announce-ask-session-seen", "1");
++  memory.set("plannotator-announce-agent-tool-seen", "1");
++  // Notion on, auto-save on: the arrival effect would export if it ran.
++  memory.set("plannotator-notion-enabled", "true");
++  memory.set("plannotator-notion-parent-page-id", NOTION_PAGE_ID);
++  memory.set("plannotator-notion-autosave", "true");
++}
++
++class StubEventSource {
++  static readonly CONNECTING = 0;
++  static readonly OPEN = 1;
++  static readonly CLOSED = 2;
++  readonly CONNECTING = 0;
++  readonly OPEN = 1;
++  readonly CLOSED = 2;
++  readonly readyState = StubEventSource.OPEN;
++  readonly url: string;
++  readonly withCredentials = false;
++  onerror: ((event: Event) => void) | null = null;
++  onmessage: ((event: MessageEvent) => void) | null = null;
++  onopen: ((event: Event) => void) | null = null;
++
++  constructor(url: string | URL) {
++    this.url = String(url);
++  }
++
++  addEventListener(): void {}
++  close(): void {}
++  dispatchEvent(): boolean { return true; }
++  removeEventListener(): void {}
++}
++
++const PLAN = "# Plan: move tokens\n\nStore refresh tokens in the keychain.\n";
++const OPENUI_FENCE = "```openui\nroot = Text(\"hello\")\n```";
++const ROOT_WITH_PREVIEW = `# Plan\n\n[Open notes](notes.md)\n\n${OPENUI_FENCE}\n`;
++const LINKED_WITH_PREVIEW = `# notes.md\n\nBody of notes.md.\n\n${OPENUI_FENCE}\n`;
++
++const OMP_EXECUTION = {
++  choices: [
++    { id: "execute", label: "Approve and execute", disabled: false },
++    { id: "compact", label: "Approve and compact context", disabled: false },
++    { id: "keep", label: "Approve and keep context", disabled: true },
++  ],
++  tiers: [
++    { role: "slow", provider: "test", model: "slow-model" },
++    { role: "default", provider: "test", model: "default-model" },
++  ],
++};
++
++interface RequestLog {
++  saveNotes: Array<Record<string, unknown>>;
++  approves: Array<Record<string, unknown>>;
++  docs: string[];
++}
++
++let log: RequestLog = { saveNotes: [], approves: [], docs: [] };
++
++function makeFetch(plan: unknown): typeof fetch {
++  // SAFETY: the app only ever calls fetch(input, init); the double implements
++  // that call signature and not `fetch.preconnect`.
++  const impl = async (input: RequestInfo | URL, init?: RequestInit) => {
++    const rawUrl = input instanceof Request ? input.url : String(input);
++    if (rawUrl.startsWith("https://api.github.com/")) return new Response(null, { status: 404 });
++
++    const url = new URL(rawUrl, "http://localhost");
++    if (url.pathname === "/api/plan") return Response.json(plan);
++    if (url.pathname === "/api/ai/capabilities") return Response.json({ available: false, providers: [] });
++    if (url.pathname === "/api/draft") return Response.json({ error: "Not found" }, { status: 404 });
++    if (url.pathname === "/api/save-notes") {
++      log.saveNotes.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
++      return Response.json({ results: { notion: { success: true } } });
++    }
++    if (url.pathname === "/api/approve") {
++      log.approves.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
++      return Response.json({ ok: true });
++    }
++    if (url.pathname === "/api/doc") {
++      const filepath = url.searchParams.get("path") ?? "";
++      log.docs.push(filepath);
++      return Response.json({ markdown: LINKED_WITH_PREVIEW, filepath, renderAs: "markdown" });
++    }
++    return Response.json({});
++  };
++  return impl as unknown as typeof fetch;
++}
++
++let root: Root | null = null;
++let host: HTMLElement | null = null;
++
++async function settle(): Promise<void> {
++  await act(async () => {
++    await new Promise((resolve) => setTimeout(resolve, 0));
++  });
++}
++
++async function waitFor(check: () => unknown, what: string): Promise<void> {
++  for (let attempt = 0; attempt < 60 && !check(); attempt += 1) await settle();
++  if (!check()) throw new Error(`timed out waiting for ${what}`);
++}
++
++function primaryButton(): HTMLButtonElement | null {
++  return document.querySelector<HTMLButtonElement>("[data-decision-primary]");
++}
++
++function ompReviewPlan(extra: Record<string, unknown> = {}) {
++  return {
++    plan: PLAN,
++    origin: "pi",
++    sharingEnabled: false,
++    planDir: "/projects/demo",
++    notion: true,
++    serverConfig: {},
++    ompExecution: OMP_EXECUTION,
++    ...extra,
++  };
++}
++
++function plainPlan(extra: Record<string, unknown> = {}) {
++  return {
++    plan: PLAN,
++    origin: "pi",
++    sharingEnabled: false,
++    notion: true,
++    serverConfig: {},
++    ...extra,
++  };
++}
++
++async function mount(
++  plan: unknown,
++  props: { loadOpenUIFrame?: () => Promise<string> } = {},
++): Promise<void> {
++  setStorageBackend(memoryBackend);
++  seedStorage();
++  log = { saveNotes: [], approves: [], docs: [] };
++  globalThis.fetch = makeFetch(plan);
++  // SAFETY: the App only uses EventSource's constructor, handlers, and close.
++  globalThis.EventSource = StubEventSource as unknown as typeof EventSource;
++  host = document.createElement("div");
++  document.body.appendChild(host);
++  root = createRoot(host);
++  await act(async () => {
++    root?.render(<App {...props} />);
++  });
++  await waitFor(() => primaryButton(), "the decision control");
++}
++
++afterEach(async () => {
++  if (root) await act(async () => root?.unmount());
++  root = null;
++  host?.remove();
++  host = null;
++  globalThis.fetch = originalFetch;
++  globalThis.EventSource = originalEventSource;
++  log = { saveNotes: [], approves: [], docs: [] };
++  memory.clear();
++  resetStorageBackend();
++  if (hasDom) document.body.replaceChildren();
++});
++
++afterAll(() => {
++  resetStorageBackend();
++});
++
++describe.if(hasDom)("OMP review surface", () => {
++  test("an OMP review defers note exports until OMP accepted", async () => {
++    await mount(ompReviewPlan());
++    await waitFor(() => document.querySelector("[data-pn-omp-execution]"), "the OMP execution control");
++
++    // The arrival effect has had its chance; nothing may be exported yet.
++    await settle();
++    await settle();
++    expect(log.saveNotes).toEqual([]);
++
++    await act(async () => primaryButton()!.click());
++    await waitFor(() => log.approves.length === 1, "the approval POST");
++
++    expect(log.approves[0]!.ompExecution).toEqual({ choice: "compact", role: "default" });
++    // The deferred export rides the accepted approval instead.
++    expect(log.approves[0]!.notion).toEqual({ plan: PLAN, parentPageId: NOTION_PAGE_ID });
++    expect(log.saveNotes).toEqual([]);
++  });
++
++  test("a plain review keeps the arrival auto-save", async () => {
++    await mount(plainPlan());
++    await waitFor(() => log.saveNotes.length > 0, "the arrival export");
++    expect(document.querySelector("[data-pn-omp-execution]")).toBeNull();
++    expect(log.saveNotes[0]!.notion).toEqual({ plan: PLAN, parentPageId: NOTION_PAGE_ID });
++    expect(log.docs).toEqual([]);
++  });
++
++  test("the OpenUI preview stays on the root plan", async () => {
++    await mount(ompReviewPlan({ plan: ROOT_WITH_PREVIEW }), {
++      loadOpenUIFrame: async () => "<html><body><!--OPENUI_PLAN_INPUT--></body></html>",
++    });
++    await waitFor(() => document.querySelector("[data-pn-openui-preview]"), "the root preview");
++    expect(document.querySelectorAll("[data-pn-openui-preview]")).toHaveLength(1);
++
++    const link = document.querySelector<HTMLAnchorElement>('a[title="Open: notes.md"]');
++    if (!link) throw new Error("the linked document link did not render");
++    await act(async () => link.click());
++    await waitFor(() => document.body.textContent?.includes("Body of notes.md"), "the linked document");
++
++    expect(log.docs).toEqual(["notes.md"]);
++    // The linked document's own `openui` fence stays plain source.
++    expect(document.querySelectorAll("[data-pn-openui-preview]")).toHaveLength(0);
++  });
++});
 diff --git a/packages/editor/App.tsx b/packages/editor/App.tsx
-index 8006b6ce6..3d98c1e23 100644
+index 8006b6ce6..f7e25f8f8 100644
 --- a/packages/editor/App.tsx
 +++ b/packages/editor/App.tsx
 @@ -12,7 +12,7 @@
@@ -2197,7 +2481,28 @@ index 8006b6ce6..3d98c1e23 100644
          if (data.mode === 'annotate' || data.mode === 'annotate-last' || folderLike || data.mode === 'annotate-app') {
            setAnnotateMode(true);
            setAnnotateSource(data.mode === 'annotate-last' ? 'message' : folderLike ? 'folder' : 'file');
-@@ -4680,6 +4726,19 @@ const App: React.FC = () => {
+@@ -4374,6 +4420,11 @@ const App: React.FC = () => {
+   useEffect(() => {
+     if (!isApiMode || !markdown || isSharedSession || annotateMode || archive.archiveMode) return;
+     if (autoSaveAttempted.current) return;
++    // An OMP review decides nothing on arrival: an export made now would
++    // precede the decision the reviewer has not made yet. Its exports ride the
++    // approved request instead, where the server runs them only after OMP
++    // accepted. A plain review keeps the arrival auto-save.
++    if (ompExecution) return;
+ 
+     const body: { obsidian?: object; bear?: object; octarine?: object; notion?: object } = {};
+     const targets: string[] = [];
+@@ -4453,7 +4504,7 @@ const App: React.FC = () => {
+         return {};
+       });
+     autoSavePromiseRef.current = autoSavePromise;
+-  }, [isApiMode, markdown, isSharedSession, annotateMode]);
++  }, [isApiMode, markdown, isSharedSession, annotateMode, ompExecution]);
+ 
+   // Global paste listener for image attachments
+   useEffect(() => {
+@@ -4680,6 +4731,19 @@ const App: React.FC = () => {
    // …" row: the body is a bare approval, so no notes reach the agent even on
    // a host that would deliver them.
    const handleApprove = async (options?: { discardFeedback?: boolean }): Promise<boolean> => {
@@ -2217,7 +2522,7 @@ index 8006b6ce6..3d98c1e23 100644
      setIsSubmitting(true);
      sendStarted();
      let sentFeedback: string | undefined;
-@@ -4699,10 +4758,11 @@ const App: React.FC = () => {
+@@ -4699,10 +4763,11 @@ const App: React.FC = () => {
          : autoSaveResultsRef.current;
  
        // Build request body - include integrations if enabled
@@ -2230,7 +2535,7 @@ index 8006b6ce6..3d98c1e23 100644
  
        // Include permission mode for Claude Code
        if (origin === 'claude-code') {
-@@ -4772,6 +4832,14 @@ const App: React.FC = () => {
+@@ -4772,6 +4837,14 @@ const App: React.FC = () => {
        }
        sentFeedback = body.feedback;
  
@@ -2245,7 +2550,7 @@ index 8006b6ce6..3d98c1e23 100644
        flushToolbarCounts();
        const res = await fetch(withDraftClient('/api/approve'), {
          method: 'POST',
-@@ -4783,10 +4851,19 @@ const App: React.FC = () => {
+@@ -4783,10 +4856,19 @@ const App: React.FC = () => {
          setIsSubmitting(false);
          return false;
        }
@@ -2266,7 +2571,7 @@ index 8006b6ce6..3d98c1e23 100644
        // A 500 used to fall through to the Approved screen (#1392).
        await assertSendOk(res);
        setSubmitted('approved');
-@@ -7801,6 +7878,16 @@ const App: React.FC = () => {
+@@ -7801,6 +7883,16 @@ const App: React.FC = () => {
            notionConfigured={notesSaveAvailable && isNotionConfigured()}
          />
  
@@ -2283,7 +2588,7 @@ index 8006b6ce6..3d98c1e23 100644
          {/* The provider is render-transparent (context only, no DOM), so it can
              open here without changing the shell's element structure or order.
              It has to: the compact navigator renders the SAME TableOfContents as
-@@ -7848,6 +7935,16 @@ const App: React.FC = () => {
+@@ -7848,6 +7940,16 @@ const App: React.FC = () => {
              subtitle={compactDocumentTitle}
              onClose={closeCompactPlanSurface}
            >
@@ -2300,11 +2605,13 @@ index 8006b6ce6..3d98c1e23 100644
              <CompactPlanReview
                feedbackSummary={compactFeedbackSummary}
                actions={compactReviewActions}
-@@ -8264,6 +8361,7 @@ const App: React.FC = () => {
+@@ -8264,6 +8366,9 @@ const App: React.FC = () => {
                  ) : (
                    <Viewer
                      key={viewerContentKey}
-+                    renderCodePreview={renderCodePreview}
++                    // A preview belongs to the root plan this review is about;
++                    // a linked document keeps its plain, commentable source.
++                    renderCodePreview={linkedDocHook.isActive ? undefined : renderCodePreview}
                      ref={viewerRef}
                      // The light version of the Inbox's one viewer: the lightbox steps through the document's images (approval "inbox-image-viewer").
                      imageLightboxStepping
@@ -2868,3 +3175,15 @@ index 447e19700..830cd4bbd 100644
            ) : (
              (() => {
                const question = questionIndex.byBlock.get(group.block.id);
+diff --git a/tests/dom-test-list.txt b/tests/dom-test-list.txt
+index 80106d97f..b3c144722 100644
+--- a/tests/dom-test-list.txt
++++ b/tests/dom-test-list.txt
+@@ -745,6 +745,7 @@ packages/editor/App.restoreAcrossEdit.test.tsx
+ packages/editor/App.notUtf8Edit.test.tsx
+ packages/editor/App.documentDrafts.test.tsx
+ packages/editor/App.planLinkedDrafts.test.tsx
++packages/editor/App.ompReview.test.tsx
+ packages/editor/App.bundle.test.tsx
+ packages/editor/App.bundleBackScroll.test.tsx
+ packages/editor/App.windowsPaths.test.tsx

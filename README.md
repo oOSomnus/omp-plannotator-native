@@ -71,7 +71,7 @@ Tests import the plugin through `./index` and resolve the omp package from the p
 ## Boundaries and limitations
 
 - The native approval dialog remains in place. Startup failures, plan file changes, and late decisions from old reviews do not trigger automatic execution.
-- Submit plan changes through browser feedback and resubmit for review. The bridge re-reads the plan before asking omp to accept, while edits in the native dialog may still be in memory.
+- Submit plan changes through browser feedback and resubmit for review. The bridge re-reads the plan file and refuses a mismatch before asking omp to accept, while edits in the native dialog may still be in memory. omp then finalizes the approval from its own read after the choice, and its `resolvePlanReview` callback accepts only the choice and role (omp `19.5.1`), so a write landing between those two reads cannot be observed by the bridge; only an omp core change that finalizes the reviewed bytes can close that window.
 - Closing the browser does not automatically close the native review.
 - omp determines whether `compact` succeeds; small sessions may return `Nothing to compact (session too small)`. omp accepting the decision does not mean compaction finished.
 - `execute` starts from the plan alone, so an approval that also carries notes is refused for it; use `compact`/`keep` for notes, or request changes.
