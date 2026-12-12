@@ -5,14 +5,26 @@ Connects native plan approval in omp (`@oh-my-pi/pi-coding-agent`) to the Planno
 ## Features and behavior
 
 - `/plan` enters planning mode. The bridge opens Plannotator when the agent submits a plan through `xd://propose` or you open a native review with `/plan-review`.
-- Browser **approval** hands control to the native `compact` branch and explicitly selects the `default` execution tier, even when another tier is listed first or the native slider points elsewhere.
-- If the review offers no selectable `default` tier, approval is refused with a warning and the native dialog stays open; the bridge never falls back to another tier.
+- The review page shows omp's own execution rows (`execute` / `compact` / `keep`) and, when the review has more than one, its model roles. The pick travels to omp through the request's callback: the page shows **Approved** only after omp accepted the decision. A refused pick (a role that cannot hold the context, a stale tab, a decision already in flight) keeps the review and its notes, and says why.
+- A review whose plan names `openui` fences draws them with the official OpenUI component library above the source. It renders inside a sandboxed frame with no network, no same-origin access and no way back into the review; an unrenderable program keeps its source and the rest of the plan. Which views a plan uses is the planning model's call.
+- While plan mode is active, a planning prompt also asks the model for a reader-first plan: a TL;DR, the reasons above the detail (pyramid principle), interfaces/modules/invariants, and one editing pass for AI-sounding prose.
 - Browser **rejection with feedback** hands control to the native `refine` branch.
 - The native approval dialog remains available, including to writable omp Collab guests. The first accepted decision settles the native review.
 
 ## Installation / update
 
-Install the Plannotator provider and the bridge:
+The browser approval channel needs a Plannotator provider build that carries `omp-plan-approval` (this repository's patch against `v0.29.29`); the stock `@plannotator/pi-extension` only reviews plans and would fall back to the native dialog after the 5-second timeout. Build that checkout, install the bridge, then link both:
+
+```sh
+# in this repository
+bun run install:openui-skill "$PROVIDER"   # after the provider build (see below)
+omp plugin link "$PROVIDER/apps/pi-extension"
+omp plugin link "$PWD"
+```
+
+The provider checkout itself: apply `patches/plannotator-v0.29.29-omp-plan-review.patch` at commit `0cc668eb`, then `bun install --frozen-lockfile && bun run build:viewer-pin && NODE_ENV=production bun run build:pi`. `install:openui-skill` downloads the official OpenUI skill at its pinned revision into `skills/openui` and copies the build's component reference to `.openui-standard-library.json`; both are git-ignored and only needed for the preview.
+
+Without a matching provider the bridge refuses to open a page it cannot approve through and says so; install the stock extension instead if you only want the review UI:
 
 ```sh
 omp plugin install @plannotator/pi-extension
@@ -37,7 +49,8 @@ Manual fallback: copy only `index.ts` to `$HOME/.omp/agent/extensions/omp-planno
 ## Version baseline
 
 - omp `19.5.1` (verified runtime and pinned development dependency)
-- `@plannotator/pi-extension@0.29.29` (verified plan review provider)
+- Plannotator `v0.29.29` (`0cc668eb`) as the provider this patch applies to (`0.29.29-omp.1` when built)
+- OpenUI `@openuidev/react-lang@1.3.0`, `@openuidev/react-ui@0.20.3` for the preview frame
 - Bun `1.4.5` for development and testing
 
 ## Development
@@ -58,7 +71,8 @@ Tests import the plugin through `./index` and resolve the omp package from the p
 
 ## Boundaries and limitations
 
-- The native approval dialog remains in place. Startup failures, plan file changes, and late approvals from old reviews do not trigger automatic execution.
-- Submit plan changes through browser feedback and resubmit for review. The bridge checks the on-disk plan before approving, while edits in the native dialog may still be in memory.
+- The native approval dialog remains in place. Startup failures, plan file changes, and late decisions from old reviews do not trigger automatic execution.
+- Submit plan changes through browser feedback and resubmit for review. The bridge re-reads the plan before asking omp to accept, while edits in the native dialog may still be in memory.
 - Closing the browser does not automatically close the native review.
-- omp determines whether `compact` succeeds; small sessions may return `Nothing to compact (session too small)`. The bridge receiving approval does not mean compaction succeeded.
+- omp determines whether `compact` succeeds; small sessions may return `Nothing to compact (session too small)`. omp accepting the decision does not mean compaction finished.
+- `execute` starts from the plan alone, so an approval that also carries notes is refused for it; use `compact`/`keep` for notes, or request changes.

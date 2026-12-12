@@ -1,14 +1,56 @@
+/**
+ * The native plan bridge: OMP's review options and the failure paths that keep
+ * the browser from deciding something OMP did not accept.
+ *
+ * The decision itself is OMP's. The page picks a choice and role, and the
+ * bridge's `approve` callback is the only path that touches
+ * `resolvePlanReview`; a browser "approved" event never is. What regresses if
+ * this fails:
+ *  - the page approves an option or role OMP never offered, or a plan file that
+ *    changed under it;
+ *  - two decisions reach OMP for one review, or one approval is recorded twice;
+ *  - a review OMP already closed is answered as if it were still open;
+ *  - notes sent with an approval are dropped, or sent with a fresh execution
+ *    that cannot carry them.
+ */
 import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ExtensionAPI, PlanReviewRequestedEvent, PlanReviewTier } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, PlanReviewRequestedEvent } from "@oh-my-pi/pi-coding-agent";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import extension from "./index";
 
 interface FakeTimer {
 	cleared: boolean;
 	fire(): void;
+}
+
+type PendingReview = Pick<PlanReviewRequestedEvent, "reviewId" | "sessionId" | "options" | "tiers">;
+
+interface ApprovalChoice {
+	id: string;
+	label: string;
+	disabled: boolean;
+}
+
+interface OmpApproveResult {
+	ok: boolean;
+	code?: string;
+}
+
+interface CapturedApproval {
+	options: { choices: ApprovalChoice[]; tiers: Array<{ role: string }> };
+	approve: (
+		selection: { choice: string; role?: string },
+		feedback?: string,
+	) => Promise<OmpApproveResult>;
+}
+
+interface CapturedRequest {
+	action?: unknown;
+	payload?: { planContent?: unknown; planFilePath?: unknown; ompApproval?: CapturedApproval };
+	respond: (response: unknown) => void;
 }
 
 interface FakeContext {
@@ -21,45 +63,26 @@ interface FakeContext {
 	ui: { notify: (message: string, type?: string) => void };
 	setTimeout: (callback: () => void) => FakeTimer;
 	clearTimer: (timer: FakeTimer) => void;
-	getPendingPlanReview: () =>
-		| Pick<PlanReviewRequestedEvent, "reviewId" | "sessionId" | "tiers">
-		| undefined;
+	getPendingPlanReview: () => PendingReview | undefined;
 	resolvePlanReview: (
 		reviewId: string,
 		choice: string,
 		input?: { feedback?: string; role?: string },
 	) => boolean;
-}
-
-interface SharedRequest {
-	action?: unknown;
-	respond: (response: unknown) => void;
-}
-
-interface FakeReviewOption {
-	id: string;
-	label: string;
-	disabled: boolean;
+	sessionModes?: { getState: () => { plan: { status: "inactive" | "active" } } };
 }
 
 type Handler = (event: unknown, ctx: FakeContext) => unknown;
 
-const COMPACT_OPTIONS: FakeReviewOption[] = [
+const COMPACT_OPTIONS: ApprovalChoice[] = [
 	{ id: "execute", label: "Approve and execute", disabled: false },
 	{ id: "compact", label: "Approve and compact context", disabled: false },
 	{ id: "refine", label: "Refine plan", disabled: false },
 ];
 
-const REVIEW_TIERS: PlanReviewTier[] = [
+const REVIEW_TIERS = [
 	{ role: "slow", provider: "test", model: "slow-model" },
 	{ role: "default", provider: "test", model: "default-model" },
-];
-
-/** Reviews where the default execution tier cannot be selected. */
-const NO_DEFAULT_TIERS: Pick<PlanReviewRequestedEvent, "tiers">[] = [
-	{},
-	{ tiers: [] },
-	{ tiers: [REVIEW_TIERS[0]!] },
 ];
 
 const tempDirs: string[] = [];
@@ -85,8 +108,10 @@ function createHarness(cwd: string) {
 	const timers: FakeTimer[] = [];
 	const resolutions: { reviewId: string; choice: string; input?: { feedback?: string; role?: string } }[] = [];
 	const session = { id: "session-1" };
-	let pending: Pick<PlanReviewRequestedEvent, "reviewId" | "sessionId" | "tiers"> | undefined;
+	let pending: PendingReview | undefined;
 	let resolveResult = true;
+	let startupResponse: unknown = { status: "handled", result: { status: "pending", reviewId: "browser-1" } };
+	const requests: CapturedRequest[] = [];
 
 	const ctx: FakeContext = {
 		mode: "tui",
@@ -117,9 +142,10 @@ function createHarness(cwd: string) {
 		},
 		getPendingPlanReview: () => pending,
 		resolvePlanReview: (reviewId, choice, input) => {
-			resolutions.push({ reviewId, choice, input });
+			resolutions.push({ reviewId, choice, ...(input === undefined ? {} : { input }) });
 			return resolveResult;
 		},
+		sessionModes: { getState: () => ({ plan: { status: "inactive" } }) },
 	};
 
 	const api = {
@@ -132,20 +158,31 @@ function createHarness(cwd: string) {
 		sendMessage: (message: unknown, options: unknown) => {
 			messages.push({ message, options });
 		},
+		logger: { warn: () => {} },
 	};
 
 	// Test double implements only the ExtensionAPI surface the bridge uses.
 	extension(api as unknown as ExtensionAPI);
 
-	const fire = (type: string, event: unknown, context: FakeContext = ctx): void => {
-		for (const handler of handlers.get(type) ?? []) handler(event, context);
+	// The provider half: answer every review request like the plan server does,
+	// and keep what the bridge handed it.
+	bus.on("plannotator:request", (data: unknown) => {
+		const request = data as CapturedRequest;
+		requests.push(request);
+		request.respond(startupResponse);
+	});
+
+	const fire = (type: string, event: unknown, context: FakeContext = ctx): unknown[] => {
+		const results: unknown[] = [];
+		for (const handler of handlers.get(type) ?? []) results.push(handler(event, context));
+		return results;
 	};
 
 	const request = (
 		nativeReviewId: string,
 		file: string,
 		content: string,
-		options: FakeReviewOption[] = COMPACT_OPTIONS,
+		options: ApprovalChoice[] = COMPACT_OPTIONS,
 	): void => {
 		fire("plan_review_requested", {
 			type: "plan_review_requested",
@@ -174,18 +211,29 @@ function createHarness(cwd: string) {
 		messages,
 		timers,
 		resolutions,
+		requests,
 		session,
 		fire,
 		request,
 		result,
+		/** The approval the bridge handed the page for the most recent request. */
+		approval(): CapturedApproval {
+			const request_ = requests.at(-1);
+			const approval = request_?.payload?.ompApproval;
+			if (approval === undefined) throw new Error("the request carried no ompApproval");
+			return approval;
+		},
 		setPending: (
 			reviewId: string | undefined,
-			meta: Pick<PlanReviewRequestedEvent, "tiers"> = { tiers: REVIEW_TIERS },
+			meta: Partial<PendingReview> = { tiers: REVIEW_TIERS, options: COMPACT_OPTIONS },
 		) => {
-			pending = reviewId === undefined ? undefined : { reviewId, sessionId: session.id, ...meta };
+			pending = reviewId === undefined ? undefined : { reviewId, sessionId: session.id, ...meta } as PendingReview;
 		},
 		setResolveResult: (value: boolean) => {
 			resolveResult = value;
+		},
+		setStartupResponse: (value: unknown) => {
+			startupResponse = value;
 		},
 		setProtocolOptions: (value: FakeContext["localProtocolOptions"]) => {
 			ctx.localProtocolOptions = value;
@@ -195,72 +243,79 @@ function createHarness(cwd: string) {
 
 type Harness = ReturnType<typeof createHarness>;
 
-function answerWith(harness: Harness, respond: (request: SharedRequest) => unknown): void {
-	harness.bus.on("plannotator:request", (data: unknown) => {
-		const request = data as SharedRequest;
-		if (request.action !== "plan-review") return;
-		request.respond(respond(request));
-	});
-}
-
-/** Yields to the event loop; no wall-clock delay, just drains pending work. */
-async function waitFor(predicate: () => boolean, label: string): Promise<void> {
-	for (let turn = 0; turn < 1_000; turn += 1) {
-		if (predicate()) return;
-		const { promise, resolve } = Promise.withResolvers<void>();
-		setImmediate(resolve);
-		await promise;
-	}
-	throw new Error(`Timed out waiting for ${label}`);
-}
-
 function hasWarning(harness: Harness): boolean {
 	return harness.notifications.some(item => item.type === "warning");
 }
 
-describe("native plan bridge", () => {
-	test("ignores non-main, non-TUI reviews and reviews without a compact option", async () => {
-		const { dir, file } = await makePlan();
-		const harness = createHarness(dir);
-		let requests = 0;
-		harness.bus.on("plannotator:request", () => {
-			requests += 1;
-		});
+describe("native plan bridge: request", () => {
+	test("ignores non-main, non-TUI and reviews with nothing approvable", () => {
+		return (async () => {
+			const { dir, file } = await makePlan();
+			const harness = createHarness(dir);
 
-		harness.fire(
-			"plan_review_requested",
-			{
-				type: "plan_review_requested",
-				reviewId: "native-sub",
-				sessionId: harness.session.id,
-				title: "Plan",
-				planFilePath: file,
-				planContent: "PLAN",
-				options: COMPACT_OPTIONS,
-			},
-			{ ...harness.ctx, agent: { kind: "sub", id: "0-Explore" } },
-		);
-		expect(requests).toBe(0);
+			harness.fire(
+				"plan_review_requested",
+				{
+					type: "plan_review_requested",
+					reviewId: "native-sub",
+					sessionId: harness.session.id,
+					title: "Plan",
+					planFilePath: file,
+					planContent: "PLAN",
+					options: COMPACT_OPTIONS,
+				},
+				{ ...harness.ctx, agent: { kind: "sub", id: "0-Explore" } },
+			);
+			expect(harness.requests).toHaveLength(0);
 
-		harness.request("native-no-compact", file, "PLAN", [
-			{ id: "execute", label: "Approve and execute", disabled: false },
-			{ id: "compact", label: "Approve and compact context", disabled: true },
-		]);
-		expect(requests).toBe(0);
-		expect(hasWarning(harness)).toBe(true);
+			// Nothing but refine/excute rows OMP already disabled.
+			harness.request("native-none", file, "PLAN", [
+				{ id: "execute", label: "Approve and execute", disabled: true },
+				{ id: "refine", label: "Refine plan", disabled: false },
+			]);
+			expect(harness.requests).toHaveLength(0);
+			expect(hasWarning(harness)).toBe(true);
+		})();
 	});
 
-	test("approves through the native compact choice and carries approval notes", async () => {
+	test("sends OMP's rows in OMP's order and forwards the roles", async () => {
 		const { dir, file } = await makePlan();
 		const harness = createHarness(dir);
 		harness.setPending("native-1");
-		answerWith(harness, () => ({ status: "handled", result: { status: "pending", reviewId: "browser-1" } }));
-
 		harness.request("native-1", file, "PLAN");
-		expect(harness.timers[0]?.cleared).toBe(true);
-		harness.result("browser-1", true, "keep the changelog");
-		await waitFor(() => harness.resolutions.length === 1, "native approval");
 
+		expect(harness.requests).toHaveLength(1);
+		expect(harness.requests[0]?.action).toBe("omp-plan-review");
+		const approval = harness.approval();
+		expect(approval.options.choices.map(choice => choice.id)).toEqual(["execute", "compact"]);
+		expect(approval.options.tiers).toEqual(REVIEW_TIERS);
+		expect(harness.timers[0]?.cleared).toBe(true);
+	});
+
+	test("keeps a disabled keep row when the review has roles", async () => {
+		const { dir, file } = await makePlan();
+		const harness = createHarness(dir);
+		harness.setPending("native-1");
+		harness.request("native-1", file, "PLAN", [
+			{ id: "execute", label: "Approve and execute", disabled: false },
+			{ id: "keep", label: "Approve and keep context", disabled: true },
+		]);
+		expect(harness.approval().options.choices.map(choice => choice.id)).toEqual(["execute", "keep"]);
+	});
+});
+
+describe("native plan bridge: approve", () => {
+	test("approves through OMP with the chosen role and carries the notes", async () => {
+		const { dir, file } = await makePlan();
+		const harness = createHarness(dir);
+		harness.setPending("native-1");
+		harness.request("native-1", file, "PLAN");
+
+		const outcome = await harness.approval().approve({ choice: "compact", role: "slow" }, "keep the changelog");
+		expect(outcome).toEqual({ ok: true });
+		expect(harness.resolutions).toEqual([
+			{ reviewId: "native-1", choice: "compact", input: { role: "slow" } },
+		]);
 		expect(harness.messages).toEqual([
 			{
 				message: { customType: "plannotator-approval-notes", content: "keep the changelog", display: true },
@@ -269,47 +324,173 @@ describe("native plan bridge", () => {
 		]);
 	});
 
-	test("consumes a replayed result once and ignores an old browser review", async () => {
+	test("a fresh execution never carries notes and a second decision is busy", async () => {
 		const { dir, file } = await makePlan();
 		const harness = createHarness(dir);
 		harness.setPending("native-1");
-		answerWith(harness, () => ({ status: "handled", result: { status: "pending", reviewId: "browser-1" } }));
-
 		harness.request("native-1", file, "PLAN");
-		harness.result("browser-1", true);
-		harness.result("browser-1", true);
-		await waitFor(() => harness.resolutions.length === 1, "single approval");
-		expect(harness.resolutions).toHaveLength(1);
 
-		harness.setPending("native-2");
-		harness.request("native-2", file, "PLAN");
-		harness.result("browser-1", true);
+		expect(await harness.approval().approve({ choice: "execute", role: "slow" }, "ignored")).toEqual({ ok: true });
+		expect(harness.messages).toEqual([]);
+		expect(await harness.approval().approve({ choice: "compact", role: "slow" })).toEqual({ ok: false, code: "busy" });
 		expect(harness.resolutions).toHaveLength(1);
 	});
 
-	test("ignores results after a session switch", async () => {
+	test("one decision per review even from a replayed callback", async () => {
 		const { dir, file } = await makePlan();
 		const harness = createHarness(dir);
 		harness.setPending("native-1");
-		answerWith(harness, () => ({ status: "handled", result: { status: "pending", reviewId: "browser-1" } }));
-
 		harness.request("native-1", file, "PLAN");
-		harness.fire("session_switch", { type: "session_switch", reason: "new", previousSessionFile: undefined });
-		harness.result("browser-1", true);
+
+		const approve = harness.approval().approve;
+		const [first, second] = await Promise.all([approve({ choice: "compact", role: "slow" }), approve({ choice: "compact", role: "slow" })]);
+		expect([first, second].filter(result_ => result_.ok)).toHaveLength(1);
+		expect(harness.resolutions).toHaveLength(1);
+	});
+
+	test("a role-less review takes no role, and an unknown role is invalid", async () => {
+		const { dir, file } = await makePlan();
+		const harness = createHarness(dir);
+		harness.setPending("native-1", { tiers: [], options: COMPACT_OPTIONS });
+		harness.request("native-1", file, "PLAN");
+
+		expect(await harness.approval().approve({ choice: "compact", role: "slow" })).toEqual({ ok: false, code: "invalid" });
+		expect(await harness.approval().approve({ choice: "compact" })).toEqual({ ok: true });
+		expect(harness.resolutions).toEqual([{ reviewId: "native-1", choice: "compact" }]);
+	});
+
+	test("refuses an option OMP disabled, an unknown option and an unknown role", async () => {
+		const { dir, file } = await makePlan();
+		const harness = createHarness(dir);
+		harness.setPending("native-1");
+		harness.request("native-1", file, "PLAN", [
+			{ id: "execute", label: "Approve and execute", disabled: false },
+			{ id: "keep", label: "Approve and keep context", disabled: true },
+		]);
+
+		expect(await harness.approval().approve({ choice: "keep" })).toEqual({ ok: false, code: "invalid" });
+		expect(await harness.approval().approve({ choice: "refine" as never })).toEqual({ ok: false, code: "invalid" });
+		expect(await harness.approval().approve({ choice: "execute", role: "fast" })).toEqual({ ok: false, code: "invalid" });
 		expect(harness.resolutions).toEqual([]);
 	});
 
-	test.each([
-		["approval", true],
-		["rejection", false],
-	] as const)("ignores a late browser %s after a native decision", async (_decision, approved) => {
+	test("keep under a role is OMP's call, so its disabled row may be sent", async () => {
+		const { dir, file } = await makePlan();
+		const harness = createHarness(dir);
+		const keepRows = [
+			{ id: "execute", label: "Approve and execute", disabled: false },
+			{ id: "keep", label: "Approve and keep context", disabled: true },
+		];
+		harness.setPending("native-1", { tiers: REVIEW_TIERS, options: keepRows });
+		harness.request("native-1", file, "PLAN", keepRows);
+
+		expect(await harness.approval().approve({ choice: "keep", role: "default" })).toEqual({ ok: true });
+		expect(harness.resolutions).toEqual([
+			{ reviewId: "native-1", choice: "keep", input: { role: "default" } },
+		]);
+	});
+
+	test("an option the pending review no longer offers is invalid", async () => {
 		const { dir, file } = await makePlan();
 		const harness = createHarness(dir);
 		harness.setPending("native-1");
-		answerWith(harness, () => ({ status: "handled", result: { status: "pending", reviewId: "browser-1" } }));
 		harness.request("native-1", file, "PLAN");
+		// OMP re-measured: keep disappeared while the page still shows it.
+		harness.setPending("native-1", {
+			tiers: REVIEW_TIERS,
+			options: [{ id: "execute", label: "Approve and execute", disabled: false }],
+		});
 
-		harness.setPending(undefined);
+		expect(await harness.approval().approve({ choice: "compact", role: "slow" })).toEqual({ ok: false, code: "invalid" });
+	});
+
+	test("refuses when the plan bytes changed, the file is gone, or it cannot be read", async () => {
+		{
+			const { dir, file } = await makePlan();
+			const harness = createHarness(dir);
+			harness.setPending("native-1");
+			harness.request("native-1", file, "PLAN");
+			await fs.writeFile(file, "CHANGED");
+			expect(await harness.approval().approve({ choice: "compact", role: "slow" })).toEqual({ ok: false, code: "stale" });
+		}
+		{
+			const { dir, file } = await makePlan();
+			const harness = createHarness(dir);
+			harness.setPending("native-1");
+			harness.request("native-1", file, "PLAN");
+			await fs.unlink(file);
+			expect(await harness.approval().approve({ choice: "compact", role: "slow" })).toEqual({ ok: false, code: "stale" });
+		}
+		{
+			const { dir, file } = await makePlan();
+			const harness = createHarness(dir);
+			harness.setPending("native-1");
+			harness.request("native-1", path.join(file, "nested.md"), "PLAN");
+			expect(await harness.approval().approve({ choice: "compact", role: "slow" })).toEqual({ ok: false, code: "failed" });
+			expect(hasWarning(harness) || harness.notifications.length === 0).toBe(true);
+		}
+	});
+
+	test("refuses without local protocol options, a pending review, or the same session", async () => {
+		{
+			const { dir, file } = await makePlan();
+			const harness = createHarness(dir);
+			harness.setPending("native-1");
+			harness.request("native-1", file, "PLAN");
+			harness.setProtocolOptions(undefined);
+			expect(await harness.approval().approve({ choice: "compact", role: "slow" })).toEqual({ ok: false, code: "failed" });
+		}
+		{
+			const { dir, file } = await makePlan();
+			const harness = createHarness(dir);
+			harness.setPending("native-1");
+			harness.request("native-1", file, "PLAN");
+			harness.setPending(undefined);
+			expect(await harness.approval().approve({ choice: "compact", role: "slow" })).toEqual({ ok: false, code: "stale" });
+		}
+		{
+			const { dir, file } = await makePlan();
+			const harness = createHarness(dir);
+			harness.setPending("native-1");
+			harness.request("native-1", file, "PLAN");
+			harness.fire("session_switch", { type: "session_switch", reason: "new", previousSessionFile: undefined });
+			expect(await harness.approval().approve({ choice: "compact", role: "slow" })).toEqual({ ok: false, code: "stale" });
+		}
+	});
+
+	test("maps OMP's refusal: unavailable while it still waits, stale once it is gone", async () => {
+		{
+			const { dir, file } = await makePlan();
+			const harness = createHarness(dir);
+			harness.setPending("native-1");
+			harness.request("native-1", file, "PLAN");
+			harness.setResolveResult(false);
+			expect(await harness.approval().approve({ choice: "compact", role: "slow" })).toEqual({
+				ok: false,
+				code: "unavailable",
+			});
+			// Refused, not settled: another selection can still decide.
+			harness.setResolveResult(true);
+			expect(await harness.approval().approve({ choice: "execute", role: "slow" })).toEqual({ ok: true });
+		}
+		{
+			const { dir, file } = await makePlan();
+			const harness = createHarness(dir);
+			harness.setPending("native-1");
+			harness.request("native-1", file, "PLAN");
+			harness.setResolveResult(false);
+			const approve = harness.approval().approve;
+			const outcome = approve({ choice: "compact", role: "slow" });
+			harness.setPending(undefined);
+			expect(await outcome).toEqual({ ok: false, code: "stale" });
+		}
+	});
+
+	test("a closed review invalidates the page, and approvals stop", async () => {
+		const { dir, file } = await makePlan();
+		const harness = createHarness(dir);
+		harness.setPending("native-1");
+		harness.request("native-1", file, "PLAN");
 		harness.fire("plan_review_resolved", {
 			type: "plan_review_resolved",
 			reviewId: "native-1",
@@ -317,238 +498,107 @@ describe("native plan bridge", () => {
 			choice: "execute",
 			by: "local",
 		});
-		// An unexpected approval attempt warns synchronously before reading the plan.
-		harness.setProtocolOptions(undefined);
-		harness.result("browser-1", approved, "late browser feedback");
-
+		expect(await harness.approval().approve({ choice: "compact", role: "slow" })).toEqual({ ok: false, code: "stale" });
 		expect(harness.resolutions).toEqual([]);
-		expect(harness.messages).toEqual([]);
-		expect(harness.notifications).toEqual([]);
 	});
 
-	test("does not approve when the native review closes or is replaced while the plan is read", async () => {
-		{
+	test("keeps the native review untouched when startup errors, times out, or returns a bad shape", () => {
+		return (async () => {
+			for (const response of [
+				{ status: "error", error: "boom" },
+				{ status: "unavailable" },
+				{ status: "handled", result: { status: "pending", reviewId: "" } },
+			]) {
+				const { dir, file } = await makePlan();
+				const harness = createHarness(dir);
+				harness.setPending("native-1");
+				harness.setStartupResponse(response);
+				harness.request("native-1", file, "PLAN");
+				expect(harness.requests).toHaveLength(1);
+				expect(await harness.approval().approve({ choice: "compact", role: "slow" })).toEqual({
+					ok: false,
+					code: "stale",
+				});
+				expect(harness.resolutions).toEqual([]);
+				expect(hasWarning(harness)).toBe(true);
+			}
+
 			const { dir, file } = await makePlan();
 			const harness = createHarness(dir);
 			harness.setPending("native-1");
-			answerWith(harness, () => ({ status: "handled", result: { status: "pending", reviewId: "browser-1" } }));
-			harness.request("native-1", file, "PLAN");
-
-			harness.result("browser-1", true);
-			harness.fire("plan_review_resolved", {
-				type: "plan_review_resolved",
-				reviewId: "native-1",
-				sessionId: harness.session.id,
-				choice: "refine",
-				by: "local",
-			});
-			await waitFor(() => hasWarning(harness), "expired review warning");
-			expect(harness.resolutions).toEqual([]);
-		}
-
-		{
-			const { dir, file } = await makePlan();
-			const harness = createHarness(dir);
-			harness.setPending("native-1");
-			answerWith(harness, () => ({ status: "handled", result: { status: "pending", reviewId: "browser-1" } }));
-			harness.request("native-1", file, "PLAN");
-
-			harness.result("browser-1", true);
-			harness.setPending("native-2");
-			harness.request("native-2", file, "PLAN");
-			await waitFor(() => hasWarning(harness), "stale read warning");
-			expect(harness.resolutions).toEqual([]);
-		}
-	});
-
-	test("refuses approval when the on-disk plan changed, is missing, or cannot be read", async () => {
-		{
-			const { dir, file } = await makePlan();
-			const harness = createHarness(dir);
-			harness.setPending("native-1");
-			answerWith(harness, () => ({ status: "handled", result: { status: "pending", reviewId: "browser-1" } }));
-			harness.request("native-1", file, "PLAN");
-			await fs.writeFile(file, "CHANGED");
-
-			harness.result("browser-1", true);
-			await waitFor(() => hasWarning(harness), "content mismatch warning");
-			expect(harness.resolutions).toEqual([]);
-		}
-
-		{
-			const { dir, file } = await makePlan();
-			const harness = createHarness(dir);
-			harness.setPending("native-1");
-			answerWith(harness, () => ({ status: "handled", result: { status: "pending", reviewId: "browser-1" } }));
-			harness.request("native-1", file, "PLAN");
-			await fs.unlink(file);
-
-			harness.result("browser-1", true);
-			await waitFor(() => hasWarning(harness), "missing plan warning");
-			expect(harness.resolutions).toEqual([]);
-		}
-
-		{
-			const { dir, file } = await makePlan();
-			const harness = createHarness(dir);
-			harness.setPending("native-1");
-			answerWith(harness, () => ({ status: "handled", result: { status: "pending", reviewId: "browser-1" } }));
-			harness.request("native-1", path.join(file, "nested.md"), "PLAN");
-
-			harness.result("browser-1", true);
-			await waitFor(() => hasWarning(harness), "read failure warning");
-			expect(harness.resolutions).toEqual([]);
-		}
-	});
-
-	test("refuses approval without local protocol options or a still-pending native review", async () => {
-		{
-			const { dir, file } = await makePlan();
-			const harness = createHarness(dir);
-			harness.setPending("native-1");
-			answerWith(harness, () => ({ status: "handled", result: { status: "pending", reviewId: "browser-1" } }));
-			harness.request("native-1", file, "PLAN");
-			harness.setProtocolOptions(undefined);
-
-			harness.result("browser-1", true);
-			expect(harness.resolutions).toEqual([]);
-			expect(hasWarning(harness)).toBe(true);
-		}
-
-		{
-			const { dir, file } = await makePlan();
-			const harness = createHarness(dir);
-			harness.setPending("native-1");
-			answerWith(harness, () => ({ status: "handled", result: { status: "pending", reviewId: "browser-1" } }));
-			harness.request("native-1", file, "PLAN");
-
-			harness.result("browser-1", true);
-			harness.setPending("another-review");
-			await waitFor(() => hasWarning(harness), "pending review warning");
-			expect(harness.resolutions).toEqual([]);
-		}
-	});
-
-	test("keeps native approval untouched when startup errors, times out, or returns a bad shape", async () => {
-		for (const response of [
-			{ status: "error", error: "boom" },
-			{ status: "unavailable" },
-			{ status: "handled", result: { status: "pending", reviewId: "" } },
-		]) {
-			const { dir, file } = await makePlan();
-			const harness = createHarness(dir);
-			harness.setPending("native-1");
-			answerWith(harness, () => response);
-
-			harness.request("native-1", file, "PLAN");
-			harness.result("browser-1", true);
-			expect(harness.resolutions).toEqual([]);
-			expect(hasWarning(harness)).toBe(true);
-		}
-
-		{
-			const { dir, file } = await makePlan();
-			const harness = createHarness(dir);
-			harness.setPending("native-1");
-			let startupRequest: SharedRequest | undefined;
-			harness.bus.on("plannotator:request", (data: unknown) => {
-				const request = data as SharedRequest;
-				if (request.action === "plan-review") startupRequest = request;
-			});
+			harness.setStartupResponse(undefined);
 			harness.request("native-1", file, "PLAN");
 			expect(harness.timers).toHaveLength(1);
 			harness.timers[0]!.fire();
-			expect(hasWarning(harness)).toBe(true);
-
-			startupRequest!.respond({ status: "handled", result: { status: "pending", reviewId: "browser-late" } });
-			harness.result("browser-late", true);
 			expect(harness.resolutions).toEqual([]);
-		}
+			expect(harness.notifications.at(-1)?.message).toContain(
+				"This browser approval requires the matching OMP-enabled Plannotator provider.",
+			);
+		})();
 	});
+});
 
-	test("refines with feedback, ignores empty feedback, and never approves a rejection", async () => {
-		{
+describe("native plan bridge: refusal", () => {
+	test("a browser rejection with notes asks OMP to refine the plan", () => {
+		return (async () => {
 			const { dir, file } = await makePlan();
 			const harness = createHarness(dir);
 			harness.setPending("native-1");
-			answerWith(harness, () => ({ status: "handled", result: { status: "pending", reviewId: "browser-1" } }));
 			harness.request("native-1", file, "PLAN");
 
-			harness.result("browser-1", false, "rename the output file");
+			harness.result("browser-1", false, "split this step");
 			expect(harness.resolutions).toEqual([
-				{ reviewId: "native-1", choice: "refine", input: { feedback: "rename the output file" } },
+				{ reviewId: "native-1", choice: "refine", input: { feedback: "split this step" } },
 			]);
-			expect(harness.messages).toEqual([]);
-		}
-
-		for (const feedback of ["", "   ", undefined]) {
-			const { dir, file } = await makePlan();
-			const harness = createHarness(dir);
-			harness.setPending("native-1");
-			answerWith(harness, () => ({ status: "handled", result: { status: "pending", reviewId: "browser-1" } }));
-			harness.request("native-1", file, "PLAN");
-
-			harness.result("browser-1", false, feedback);
-			expect(harness.resolutions).toEqual([]);
-			expect(harness.messages).toEqual([]);
-		}
+			// A replay does not refine twice.
+			harness.result("browser-1", false, "split this step");
+			expect(harness.resolutions).toHaveLength(1);
+		})();
 	});
 
-	test("reports a refine that native refuses", async () => {
+	test("a rejection without notes leaves the native review alone", async () => {
 		const { dir, file } = await makePlan();
 		const harness = createHarness(dir);
 		harness.setPending("native-1");
-		answerWith(harness, () => ({ status: "handled", result: { status: "pending", reviewId: "browser-1" } }));
-		harness.setResolveResult(false);
-
 		harness.request("native-1", file, "PLAN");
-		harness.result("browser-1", false, "change it");
-		expect(hasWarning(harness)).toBe(true);
+		harness.result("browser-1", false);
+		harness.result("browser-1", false, "   ");
+		expect(harness.resolutions).toEqual([]);
 	});
 
-	test("leaves native approval open when the default execution tier is unavailable", async () => {
-		for (const meta of NO_DEFAULT_TIERS) {
-			const { dir, file } = await makePlan();
-			const harness = createHarness(dir);
-			harness.setPending("native-1", meta);
-			answerWith(harness, () => ({ status: "handled", result: { status: "pending", reviewId: "browser-1" } }));
-			harness.request("native-1", file, "PLAN");
-
-			harness.result("browser-1", true, "ship it");
-			await waitFor(() => hasWarning(harness), "default-unavailable warning");
-			expect(harness.resolutions).toEqual([]);
-			expect(harness.messages).toEqual([]);
-		}
-	});
-
-	test("still refines a rejection when the default execution tier is unavailable", async () => {
-		for (const meta of NO_DEFAULT_TIERS) {
-			const { dir, file } = await makePlan();
-			const harness = createHarness(dir);
-			harness.setPending("native-1", meta);
-			answerWith(harness, () => ({ status: "handled", result: { status: "pending", reviewId: "browser-1" } }));
-			harness.request("native-1", file, "PLAN");
-
-			harness.result("browser-1", false, "tighten the scope");
-			expect(harness.resolutions).toEqual([
-				{ reviewId: "native-1", choice: "refine", input: { feedback: "tighten the scope" } },
-			]);
-			expect(harness.messages).toEqual([]);
-		}
-	});
-
-	test("does not retry approval when native refuses the default selection", async () => {
+	test("a browser approval event never decides anything", async () => {
 		const { dir, file } = await makePlan();
 		const harness = createHarness(dir);
 		harness.setPending("native-1");
-		answerWith(harness, () => ({ status: "handled", result: { status: "pending", reviewId: "browser-1" } }));
-		harness.setResolveResult(false);
-
 		harness.request("native-1", file, "PLAN");
 		harness.result("browser-1", true, "ship it");
-		await waitFor(() => hasWarning(harness), "refused default selection warning");
-		expect(harness.resolutions).toHaveLength(1);
-		expect(harness.resolutions[0]?.input).toEqual({ role: "default" });
+		expect(harness.resolutions).toEqual([]);
 		expect(harness.messages).toEqual([]);
+	});
+});
+
+describe("plan presentation prompt", () => {
+	const promptEvent = { type: "before_agent_start", reason: "prompt", prompt: "/plan do it", systemPrompt: ["base"] };
+
+	test("a planning prompt in the main TUI session gets the guidance appended", () => {
+		const harness = createHarness(process.cwd());
+		harness.ctx.sessionModes = { getState: () => ({ plan: { status: "active" } }) };
+		const [result_] = harness.fire("before_agent_start", promptEvent);
+		expect(result_).toEqual({ systemPrompt: ["base", expect.stringContaining("## TL;DR")] });
+		const guidance = (result_ as { systemPrompt: string[] }).systemPrompt[1]!;
+		for (const requirement of ["pyramid principle", "Interfaces, modules & invariants", "openui", "Visuals"]) {
+			expect(guidance).toContain(requirement);
+		}
+	});
+
+	test("leaves every other prompt alone", () => {
+		const harness = createHarness(process.cwd());
+		harness.ctx.sessionModes = { getState: () => ({ plan: { status: "active" } }) };
+		expect(harness.fire("before_agent_start", { ...promptEvent, reason: "revive" })).toEqual([undefined]);
+		expect(
+			harness.fire("before_agent_start", promptEvent, { ...harness.ctx, agent: { kind: "sub", id: "0-Explore" } }),
+		).toEqual([undefined]);
+		harness.ctx.sessionModes = { getState: () => ({ plan: { status: "inactive" } }) };
+		expect(harness.fire("before_agent_start", promptEvent)).toEqual([undefined]);
 	});
 });

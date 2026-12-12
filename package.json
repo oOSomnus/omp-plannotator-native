@@ -9,7 +9,8 @@
     "extensions": ["index.ts"]
   },
   "scripts": {
-    "test": "bun test ./index.test.ts"
+    "test": "bun test ./index.test.ts",
+    "install:openui-skill": "bash scripts/install-openui-skill.sh"
   },
   "devDependencies": {
     "@oh-my-pi/pi-coding-agent": "19.5.1"
