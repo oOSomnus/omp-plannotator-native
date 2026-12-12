@@ -609,10 +609,10 @@ index 611199a63..9b7c61e47 100644
  						requestId: request.requestId,
 diff --git a/apps/pi-extension/server/omp-plan-approval.test.ts b/apps/pi-extension/server/omp-plan-approval.test.ts
 new file mode 100644
-index 000000000..c574df1b4
+index 000000000..4b8741bd1
 --- /dev/null
 +++ b/apps/pi-extension/server/omp-plan-approval.test.ts
-@@ -0,0 +1,314 @@
+@@ -0,0 +1,350 @@
 +/**
 + * The OMP channel of the Pi plan server (packages/shared/omp-plan-approval.ts):
 + * a review that advertises OMP's choices and roles decides nothing itself — it
@@ -627,7 +627,7 @@ index 000000000..c574df1b4
 + *    page could call it.
 + */
 +import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
++import { chmodSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 +import { tmpdir } from "node:os";
 +import { join } from "node:path";
 +import { startPlanReviewServer, type PlanServerResult } from "./serverPlan.ts";
@@ -821,6 +821,42 @@ index 000000000..c574df1b4
 +    expect(readdirSync(join(vault, "notes"))).toHaveLength(1);
 +  });
 +
++  test("a draft-index cleanup failure cannot block an accepted approval", async () => {
++    const harness = ompApproval();
++    const { server, serverSession } = await open(harness);
++    // Another page's linked-document copy keeps the index non-empty; this
++    // page's settle then has to rewrite it. A read-only drafts directory makes
++    // that write throw after OMP already accepted.
++    const saved = await postJson(server.url, "/api/draft/document?client=page-b", {
++      documents: [{ path: join(process.cwd(), "README.md"), annotations: [{ id: "note-1", text: "keep" }], globalAttachments: [] }],
++    });
++    expect(saved.status).toBe(200);
++    const drafts = join(process.env.PLANNOTATOR_DATA_DIR!, "drafts");
++    chmodSync(drafts, 0o555);
++    try {
++      const approved = await postJson(server.url, "/api/approve?client=page-a", {
++        serverSession,
++        ompExecution: { choice: "compact", role: "slow" },
++        planSave: { enabled: false },
++      });
++      expect(approved.status).toBe(200);
++      expect(harness.calls).toHaveLength(1);
++      const state = await jsonBody(await fetch(`${server.url}/api/plan/revision`));
++      expect(state.decided).toBe(true);
++
++      // The claim stayed held: the decision is not offered for a retry.
++      const late = await postJson(server.url, "/api/approve", {
++        serverSession,
++        ompExecution: { choice: "compact", role: "slow" },
++        planSave: { enabled: false },
++      });
++      expect(late.status).toBe(409);
++      expect(await codeOf(late)).toBe("omp_approval_stale");
++    } finally {
++      chmodSync(drafts, 0o755);
++    }
++  });
++
 +  test("a refusal from OMP keeps the review open and the notes intact", async () => {
 +    const harness = ompApproval();
 +    harness.replies.push({ ok: false, code: "unavailable" });
@@ -928,7 +964,7 @@ index 000000000..c574df1b4
 +  });
 +});
 diff --git a/apps/pi-extension/server/serverPlan.ts b/apps/pi-extension/server/serverPlan.ts
-index 61c905449..cd3831db1 100644
+index 61c905449..b21f79707 100644
 --- a/apps/pi-extension/server/serverPlan.ts
 +++ b/apps/pi-extension/server/serverPlan.ts
 @@ -10,7 +10,19 @@ import { contentHash, deleteDraft, loadDraft } from "../generated/draft.ts";
@@ -1147,7 +1183,7 @@ index 61c905449..cd3831db1 100644
  				// Run note integrations in parallel
  				const integrationResults: Record<string, IntegrationResult> = {};
  				const integrationPromises: Promise<void>[] = [];
-@@ -756,24 +921,6 @@ export async function startPlanReviewServer(options: {
+@@ -756,26 +921,15 @@ export async function startPlanReviewServer(options: {
  			} catch (err) {
  				console.error(`[Integration] Error:`, err);
  			}
@@ -1170,9 +1206,19 @@ index 61c905449..cd3831db1 100644
 -				feedback,
 -			);
  			deleteDraft(draftKey, draftGeneration);
- 			planDocumentDrafts?.settle(url.searchParams.get("client"));
+-			planDocumentDrafts?.settle(url.searchParams.get("client"));
++			// Draft cleanup is bookkeeping, not the decision: a read-only drafts
++			// directory must not keep an accepted approval from publishing (or
++			// release the claim, which would report busy while OMP already moved on).
++			try {
++				planDocumentDrafts?.settle(url.searchParams.get("client"));
++			} catch (error) {
++				console.error("[Plan Review] Draft cleanup failed:", error);
++			}
  			const effectivePermissionMode = requestedPermissionMode || options.permissionMode;
-@@ -797,6 +944,13 @@ export async function startPlanReviewServer(options: {
+ 			publishDecision({
+ 				approved: true,
+@@ -797,6 +951,13 @@ export async function startPlanReviewServer(options: {
  				json(res, serverSessionMismatchBody(), 409);
  				return;
  			}
@@ -1186,6 +1232,20 @@ index 61c905449..cd3831db1 100644
  			if (decisionSettled) {
  				json(res, { ok: true, duplicate: true });
  				return;
+@@ -840,7 +1001,12 @@ export async function startPlanReviewServer(options: {
+ 			}
+ 			archivePlanDecision("denied", feedback);
+ 			deleteDraft(draftKey, draftGeneration);
+-			planDocumentDrafts?.settle(url.searchParams.get("client"));
++			// Same bookkeeping boundary as an approval: the rejection is decided.
++			try {
++				planDocumentDrafts?.settle(url.searchParams.get("client"));
++			} catch (error) {
++				console.error("[Plan Review] Draft cleanup failed:", error);
++			}
+ 			publishDecision({ approved: false, feedback, savedPath, ...(answersOnly ? { answersOnly: true } : {}) });
+ 			json(res, { ok: true, savedPath });
+ 		} else if (url.pathname.startsWith("/api/")) {
 diff --git a/apps/pi-extension/vendor.sh b/apps/pi-extension/vendor.sh
 index 00599508c..3859c2d40 100755
 --- a/apps/pi-extension/vendor.sh

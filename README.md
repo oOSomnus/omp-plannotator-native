@@ -13,16 +13,27 @@ Connects native plan approval in omp (`@oh-my-pi/pi-coding-agent`) to the Planno
 
 ## Installation / update
 
-The browser approval channel needs a Plannotator provider build that carries `omp-plan-approval` (this repository's patch against `v0.29.29`); the stock `@plannotator/pi-extension` only reviews plans and would fall back to the native dialog after the 5-second timeout. Build that checkout, install the bridge, then link both:
+The browser approval channel needs a Plannotator provider build that carries `omp-plan-approval` (this repository's patch against `v0.29.29`); the stock `@plannotator/pi-extension` only reviews plans and would fall back to the native dialog after the 5-second timeout.
+
+1. Build the patched provider. Run this from the root of this repository and keep `PROVIDER` pointing at the checkout root the later commands use (not at `apps/pi-extension`):
 
 ```sh
-# in this repository
-bun run install:openui-skill "$PROVIDER"   # after the provider build (see below)
+export PROVIDER="$HOME/src/plannotator-provider"
+git clone https://github.com/backnotprop/plannotator.git "$PROVIDER"
+git -C "$PROVIDER" checkout 0cc668eb
+git -C "$PROVIDER" apply "$PWD/patches/plannotator-v0.29.29-omp-plan-review.patch"
+(cd "$PROVIDER" && bun install --frozen-lockfile && bun run build:viewer-pin && NODE_ENV=production bun run build:pi)
+```
+
+2. Still in this repository, install the OpenUI skill and link both plugins:
+
+```sh
+bun run install:openui-skill "$PROVIDER"
 omp plugin link "$PROVIDER/apps/pi-extension"
 omp plugin link "$PWD"
 ```
 
-The provider checkout itself: apply `patches/plannotator-v0.29.29-omp-plan-review.patch` at commit `0cc668eb`, then `bun install --frozen-lockfile && bun run build:viewer-pin && NODE_ENV=production bun run build:pi`. `install:openui-skill` downloads the official OpenUI skill at its pinned revision into `skills/openui` and copies the build's component reference to `.openui-standard-library.json`; both are git-ignored and only needed for the preview.
+`install:openui-skill` downloads the official OpenUI skill at its pinned revision into `skills/openui` and copies the build's component reference to `.openui-standard-library.json`; both are git-ignored and only needed for the preview.
 
 Without the patched provider, do not add this bridge: native `/plan-review` opens no page, and the request ends in the 5-second provider warning. The stock extension keeps its own workflow, where `/plannotator-plan-mode` shows the plan in the browser and Approve returns to the terminal:
 
@@ -30,12 +41,21 @@ Without the patched provider, do not add this bridge: native `/plan-review` open
 omp plugin install @plannotator/pi-extension
 ```
 
-Start a new omp session or run `/restart` to load both plugins. To update them, run these commands and restart the session:
+Start a new omp session or run `/restart` to load both plugins.
+
+Both plugins run from linked checkouts, so update them from those checkouts and rebuild the provider; there is nothing to upgrade from a registry:
 
 ```sh
-omp plugin upgrade @plannotator/pi-extension
-omp plugin upgrade omp-plannotator-native
+git -C /path/to/omp-plannotator-native pull --ff-only
+# When this repository's patch or its base moves, reset the provider checkout
+# to the base in Version baseline, re-apply the patch and rebuild:
+git -C "$PROVIDER" checkout 0cc668eb
+git -C "$PROVIDER" restore .
+git -C "$PROVIDER" apply /path/to/omp-plannotator-native/patches/plannotator-v0.29.29-omp-plan-review.patch
+(cd "$PROVIDER" && bun install --frozen-lockfile && bun run build:viewer-pin && NODE_ENV=production bun run build:pi)
 ```
+
+Restart omp afterwards; the existing links already point at both checkouts. Re-run the two `omp plugin link` commands only if a checkout moved. Do not run `omp plugin upgrade @plannotator/pi-extension` for this install: it replaces the patched link with the stock npm package.
 
 To remove the bridge:
 
