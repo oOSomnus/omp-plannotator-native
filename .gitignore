@@ -4,6 +4,3 @@ node_modules/
 /skills/openui/
 /.openui-standard-library.json
 /.openui-skill-download.*/
-
-# PR Lens writes its previews here. They are rebuilt on demand.
-.pr-lens/
