@@ -53,7 +53,14 @@ HEAD_COMMIT="$(git -C "$STAGING_DIR" rev-parse HEAD)"
 
 git -C "$STAGING_DIR" apply "$PATCH" || fail "the patch does not apply to $UPSTREAM_TAG"
 
-if ! (cd "$STAGING_DIR" && bun install --frozen-lockfile && bun run build:viewer-pin && NODE_ENV=production bun run build:pi) >&2; then
+# Vite's default Node heap (~2 GiB here) is too small; a later user flag still wins.
+if ! (
+	cd "$STAGING_DIR" &&
+		bun install --frozen-lockfile &&
+		export NODE_OPTIONS="--max-old-space-size=4096${NODE_OPTIONS:+ $NODE_OPTIONS}" &&
+		bun run build:viewer-pin &&
+		NODE_ENV=production bun run build:pi
+) >&2; then
 	fail "the provider build failed"
 fi
 

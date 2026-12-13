@@ -39,6 +39,7 @@ const SKILL_REVISION = (readFileSync(join(REPO_ROOT, "scripts/install-openui-ski
 if (SKILL_REVISION === undefined) throw new Error("the skill installer has no REVISION pin");
 const REAL_GIT = Bun.which("git") ?? "git";
 const REAL_BUN = process.execPath;
+const REAL_NODE = Bun.which("node");
 const BASH = Bun.which("bash") ?? "/bin/bash";
 
 const FAKE_GIT = `#!/usr/bin/env bash
@@ -103,6 +104,12 @@ esac
 
 const FAKE_BUN = `#!/usr/bin/env bash
 set -euo pipefail
+probe() {
+	[ -n "\${FAKE_NODE-}" ] || return 0
+	local report
+	report="$("$FAKE_NODE" -p 'JSON.stringify({heapMiB:require("node:v8").getHeapStatistics().heap_size_limit/1048576,stack:Error.stackTraceLimit})')" || return 1
+	printf '%s\\t%s\\n' "$1" "$report" >> "$FAKE_LOG/node"
+}
 case "\${1:-}" in
 	install)
 		printf 'install\\n' >> "$FAKE_LOG/bun"
@@ -112,11 +119,13 @@ case "\${1:-}" in
 	run)
 		case "\${2:-}" in
 			build:viewer-pin)
+				probe viewer
 				printf 'viewer\\n' >> "$FAKE_LOG/bun"
 				if [ "\${FAKE_BUILD_FAIL:-}" = "viewer" ]; then exit 1; fi
 				exit 0
 				;;
 			build:pi)
+				probe build-pi
 				printf 'build-pi\\n' >> "$FAKE_LOG/bun"
 				if [ "\${FAKE_BUILD_FAIL:-}" = "pi" ]; then exit 1; fi
 				mkdir -p apps/pi-extension apps/hook/.openui-preview
@@ -460,6 +469,32 @@ describe("install.sh", () => {
 		expect(second.stdout).toContain("Installed. Restart OMP or run /restart.");
 		expect(builds(f)).toBe(built);
 		expect(f.linkTarget("omp-plannotator-native")).toBe(bridgeTarget);
+	});
+
+	test.skipIf(!REAL_NODE)("provider builds give Node room and keep the caller's options", () => {
+		const cases = [
+			{ options: "", heap: [4096, 4352] as const, stack: 10 },
+			{ options: "--stack-trace-limit=17", heap: [4096, 4352] as const, stack: 17 },
+			{ options: "--max-old-space-size=3072 --stack-trace-limit=17", heap: [3072, 3328] as const, stack: 17 },
+		];
+		for (const { options, heap, stack } of cases) {
+			const f = fixture();
+			const result = f.run({ NODE_OPTIONS: options, FAKE_NODE: REAL_NODE! });
+			expect(result.exit).toBe(0);
+			expect(result.stdout).toContain("Installed. Restart OMP or run /restart.");
+			const probes = logLines(f, "node").map((line) => {
+				const [stage, report] = line.split("\t");
+				return { stage, ...(JSON.parse(report) as { heapMiB: number; stack: number }) };
+			});
+			expect(probes.map((probe) => probe.stage)).toEqual(["viewer", "build-pi"]);
+			for (const probe of probes) {
+				expect(probe.heapMiB).toBeGreaterThanOrEqual(heap[0]);
+				expect(probe.heapMiB).toBeLessThan(heap[1]);
+				expect(probe.stack).toBe(stack);
+			}
+			expect(f.linkTarget("@plannotator/pi-extension")).toBeDefined();
+			expect(f.linkTarget("omp-plannotator-native")).toBe(join(f.data, "bridges", BRIDGE_SHA_A));
+		}
 	});
 
 	test("refuses to run beside another install", () => {
