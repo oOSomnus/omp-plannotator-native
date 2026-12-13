@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import type {
 	ExtensionAPI,
 	ExtensionContext,
@@ -70,8 +71,8 @@ interface SharedReviewResult {
 /**
  * Appended to the system prompt of a planning turn only (`before_agent_start`
  * with `reason: "prompt"`, main TUI session, plan mode active). It asks for a
- * plan a stranger can follow and for the recommended shape of the text; it does
- * not prescribe which visuals to draw — that is the planner's call.
+ * plan a stranger can follow and gives criteria for choosing a visual; it does
+ * not require one.
  */
 const PLAN_PRESENTATION_GUIDANCE = `Plan presentation. This plan is reviewed in a browser, by someone who may know nothing about this project.
 
@@ -80,16 +81,30 @@ Order and shape
 - Argue top-down (the pyramid principle): the reasons that support the recommendation come first, then the evidence, current behaviour, or cause in the sections below. Open each paragraph with its point; never bury the conclusion at the end. Keep OMP's required Context, Approach and Verification sections and put execution detail under the reason it serves.
 
 Explain from zero
-- Say who this is for, how the problem shows up, and what will change for them. The first time a term appears, explain it in plain words; afterwards use its exact name. Describe an interface as who hands what to whom and what failure looks like; a module as which part owns which work; an invariant as what must never happen.
+- Write for a reader who has never seen this codebase. Before the code references, explain who is affected, what happens today and why, what will change, what must never happen, and what would show that it worked. Introduce unfamiliar terms with a concrete example or a plain description of who does what before naming the code symbol. If a paragraph only lists code locations, precede it with what the reader or operator will observe and why.
 - Keep "## Interfaces, modules & invariants" (or the same heading in the user's language) with checkable detail: signatures and fields, callers, error semantics; modules and their dependencies; state and data guarantees. When a part truly has none, say so instead of inventing one.
 
 Write like a person
 - Do one editing pass for AI tells: no generic openers, promotional adjectives, forced triads, restated summaries, or claims you cannot support. Prefer concrete verbs and examples. This pass must not drop a fact, constraint, failure path, or verification step, and it must not add anything you cannot support.
 - No before/after rewrite report, and no length, paragraph, or diagram quota: add the background the reader needs, never padding.
+- Before proposing, mentally skip filenames, symbols, code quotes and diagrams. If you cannot retell the recommendation, the sequence of changes, and the failure or success you would observe, fix the prose. Name the actor and consequence rather than replacing jargon with vague words.
 
-Visuals are the planner's call
-- Decide whether a visual helps and which form serves it. There is no required Visuals section and no approved diagram list: Markdown tables, Mermaid and OpenUI are all available, and the prose must stand without them.
-- To use OpenUI, read the official openui skill OMP offers (skill://openui and its references/openui-lang.md) and the component signatures in .openui-standard-library.json beside this extension, which is the library the review page renders. Emit one fenced openui block per view; the page draws it above the source. Skip the skill's Gateway, tool-connection and deployment steps.
+Visuals for understanding
+- Consider a visual when the reader would otherwise have to build a mental map, simulate a process, or compare several variables at once. Ask: Will it shorten the time to understand? Does it show the information and its relationships accurately? Does it reduce what the reader must keep in mind at once? Include the simplest accurate view that noticeably helps without adding a comparable burden.
+- Check the architecture, module responsibilities before and after the change, interface layers, where each constraint is enforced, and the process with its failure branches. Draw only relationships that are confirmed or that the plan explicitly changes, and separate current state from the planned change. When the change crosses a boundary between components, or adds a point where work stops, is refused, or passes to a person, include one view of that path and mark where the decision happens instead of leaving the reader to reconstruct it from prose alone.
+- For numbers or same-field comparisons use a table; for a fixed responsibility map, call order, or state flow use Mermaid; when switching between before and after, viewing independent scenarios, or expanding a layer on demand saves reading unrelated detail, prefer a fenced openui block next to the prose it explains. Do not split steps that must be read in order across tabs. Do not repeat one idea across views. Omit visuals the user asked to skip or that add no net benefit; no section or count is required. The planner writes the chosen view into the canonical plan file before proposing it; a suggestion in chat alone is not enough.
+
+Starting example (interactive tabs; it does not mean every plan needs tabs):
+\`\`\`openui
+root = Stack([paths])
+paths = Tabs([ready, blocked])
+ready = TabItem("ready", "Ready", [readyText])
+blocked = TabItem("blocked", "Blocked", [blockedText])
+readyText = TextContent("Check the result before continuing.")
+blockedText = TextContent("Stop here and inspect the failure before retrying.")
+\`\`\`
+- Keep this structure, replace the identifiers and copy, give each tab a unique ID, give each tab at least one TextContent, write in the user's language, and never copy the sample wording into the real plan. Add no HTML, remote resources, forms, or actions inside the view.
+- Those four components come from the library the review page renders; its signatures are in ${JSON.stringify(fileURLToPath(new URL("./.openui-standard-library.json", import.meta.url)))} beside this extension. For any other component, read the official openui skill OMP offers (skill://openui and its references/openui-lang.md) and that file. Skip the skill's Gateway, tool-connection and deployment steps. If the reference file is missing or a signature is unclear, stay with the example's components; never guess a component. If no view is available, keep the prose.
 - A visual that cannot render must never carry required information: keep the executable detail in the prose.`;
 
 function isExecutionChoice(value: unknown): value is OmpExecutionChoice {

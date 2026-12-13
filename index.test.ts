@@ -17,6 +17,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ExtensionAPI, PlanReviewRequestedEvent } from "@oh-my-pi/pi-coding-agent";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import extension from "./index";
@@ -632,10 +633,41 @@ describe("plan presentation prompt", () => {
 		harness.ctx.sessionModes = { getState: () => ({ plan: { status: "active" } }) };
 		const [result_] = harness.fire("before_agent_start", promptEvent);
 		expect(result_).toEqual({ systemPrompt: ["base", expect.stringContaining("## TL;DR")] });
-		const guidance = (result_ as { systemPrompt: string[] }).systemPrompt[1]!;
-		for (const requirement of ["pyramid principle", "Interfaces, modules & invariants", "openui", "Visuals"]) {
+		if (!result_ || typeof result_ !== "object" || !("systemPrompt" in result_)) {
+			throw new Error("expected before_agent_start to return prompt guidance");
+		}
+		const { systemPrompt } = result_;
+		if (!Array.isArray(systemPrompt) || typeof systemPrompt[1] !== "string") {
+			throw new Error("expected the guidance to be the last system prompt entry");
+		}
+		const guidance = systemPrompt[1];
+		for (const requirement of [
+			"pyramid principle",
+			"Interfaces, modules & invariants",
+			"never seen this codebase",
+			"shorten the time to understand",
+			"keep in mind at once",
+			"crosses a boundary between components",
+		]) {
 			expect(guidance).toContain(requirement);
 		}
+
+		const fence = guidance.match(/```openui\n([\s\S]*?)```/);
+		expect(fence).not.toBeNull();
+		const view = fence![1]!.trim();
+		expect(view.startsWith("root = Stack([paths])")).toBe(true);
+		for (const line of [
+			'paths = Tabs([ready, blocked])',
+			'ready = TabItem("ready", "Ready", [readyText])',
+			'blocked = TabItem("blocked", "Blocked", [blockedText])',
+			'readyText = TextContent(',
+			'blockedText = TextContent(',
+		]) {
+			expect(view).toContain(line);
+		}
+		expect(guidance).toContain(
+			JSON.stringify(fileURLToPath(new URL("./.openui-standard-library.json", import.meta.url))),
+		);
 	});
 
 	test("leaves every other prompt alone", () => {
