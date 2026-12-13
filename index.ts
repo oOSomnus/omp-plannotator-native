@@ -196,7 +196,9 @@ export default function (pi: ExtensionAPI): void {
 			.filter((option): option is typeof option & { id: OmpExecutionChoice } => isExecutionChoice(option.id))
 			.filter((option) => !option.disabled || (option.id === "keep" && tiers.length > 0))
 			.map((option) => ({ id: option.id, label: option.label, disabled: option.disabled }));
-		if (!choices.some((choice) => !choice.disabled || (choice.id === "keep" && tiers.length > 0))) {
+		// Every kept row already satisfies the filter above; an empty list is
+		// the only way this review has nothing the page can approve.
+		if (choices.length === 0) {
 			notify(ctx, "This review offers no execution option the browser can approve. Use the native plan review dialog.");
 			return;
 		}
@@ -234,9 +236,18 @@ export default function (pi: ExtensionAPI): void {
 			// No browser review yet (the request was never acknowledged): there is
 			// nothing to approve, and nothing OMP could have been shown.
 			if (record.browserReviewId === undefined) return { ok: false, code: "stale" };
+			// Only an approval still in flight is busy (retryable once it
+			// finishes). A settled record is closed for good: the page must
+			// reopen the review, not re-send a decision OMP already took.
+			if (record.phase === "settled") return { ok: false, code: "stale" };
 			if (record.phase !== "open") return { ok: false, code: "busy" };
 			if (!isSelection(selection)) return { ok: false, code: "invalid" };
 			if (feedback !== undefined && typeof feedback !== "string") return { ok: false, code: "invalid" };
+			// A fresh execution carries the plan alone. The provider refuses this
+			// pair too; the authoritative side must not accept notes it would drop.
+			if (selection.choice === "execute" && feedback !== undefined && feedback.trim().length > 0) {
+				return { ok: false, code: "invalid" };
+			}
 			record.phase = "approving";
 			try {
 				if (ctx.sessionManager.getSessionId() !== record.sessionId) return refuse("stale");
@@ -253,6 +264,7 @@ export default function (pi: ExtensionAPI): void {
 				} catch (error) {
 					const detail = error instanceof Error ? error.message : String(error);
 					pi.logger.warn("plannotator bridge could not read the plan", { error: detail });
+					notify(ctx, `Plan approval bridging could not re-read the plan (${detail}). ${RETRY_HINT}`);
 					return refuse("failed");
 				}
 				if (content === null) return refuse("stale");

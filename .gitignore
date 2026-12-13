@@ -3,4 +3,5 @@ node_modules/
 # Installed by scripts/install-openui-skill.sh (official skill text, pinned).
 /skills/openui/
 /.openui-standard-library.json
+/.openui-standard-library.json.tmp.*
 /.openui-skill-download.*/

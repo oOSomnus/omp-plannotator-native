@@ -37,11 +37,17 @@ fail() {
 # Download only the pinned revision, into a temporary directory this script
 # owns. Nothing from the downloaded repository is executed.
 TEMP="$(mktemp -d "$BRIDGE/.openui-skill-download.XXXXXX")"
-trap 'rm -rf "$TEMP"' EXIT
+TEMP_REFERENCE=""
+trap '[ -z "$TEMP_REFERENCE" ] || rm -f "$TEMP_REFERENCE"; rm -rf "$TEMP"' EXIT
+TEMP_REFERENCE="$(mktemp "$REFERENCE_DEST.tmp.XXXXXX")"
 
 git -C "$TEMP" init --quiet
-git -C "$TEMP" fetch --quiet --depth=1 "$REPOSITORY" "$REVISION"
-git -C "$TEMP" checkout --quiet --detach FETCH_HEAD
+# No credential prompt: this must fail, not block a non-interactive install.
+# Some remotes also refuse fetching a commit that is not a branch tip.
+GIT_TERMINAL_PROMPT=0 git -C "$TEMP" fetch --quiet --depth=1 "$REPOSITORY" "$REVISION" || fail "could not fetch ${REVISION:0:12} from $REPOSITORY
+  Check the network/proxy and that the pinned revision is still reachable;
+  some remotes refuse fetching a commit that is not a branch tip."
+GIT_TERMINAL_PROMPT=0 git -C "$TEMP" checkout --quiet --detach FETCH_HEAD || fail "could not check out the downloaded revision"
 
 HEAD_SHA="$(git -C "$TEMP" rev-parse HEAD)"
 [ "$HEAD_SHA" = "$REVISION" ] || fail "downloaded $HEAD_SHA, expected $REVISION"
@@ -54,7 +60,10 @@ mkdir -p "$BRIDGE/skills"
 if [ -e "$SKILL_DEST" ]; then
 	# A user's own copy wins over a silent overwrite: identical is a success,
 	# anything else is theirs to reconcile.
-	diff -qr "$SOURCE" "$SKILL_DEST" >/dev/null || fail "skills/openui exists and differs from ${REVISION:0:12}; move it aside and rerun to install the pinned copy."
+	if ! DIFF_OUT="$(diff -qr "$SOURCE" "$SKILL_DEST")"; then
+		printf '%s\n' "$DIFF_OUT" >&2
+		fail "skills/openui exists and differs from ${REVISION:0:12}; move it aside and rerun to install the pinned copy."
+	fi
 	printf 'skills/openui already matches %s\n' "${REVISION:0:12}"
 else
 	mv "$SOURCE" "$SKILL_DEST"
@@ -62,7 +71,11 @@ else
 fi
 
 # Same filesystem, then a rename: a reader never sees a half-written reference.
-TEMP_REFERENCE="$REFERENCE_DEST.tmp.$$"
 cp "$REFERENCE_SOURCE" "$TEMP_REFERENCE"
+# An interrupted provider build can leave an empty or truncated artifact; a
+# broken reference must not replace the working one.
+[ -s "$TEMP_REFERENCE" ] || fail "$REFERENCE_SOURCE is empty; rebuild the provider and rerun."
+bun -e 'JSON.parse(await Bun.file(process.argv.at(-1)).text())' "$TEMP_REFERENCE" >/dev/null 2>&1 \
+	|| fail "$REFERENCE_SOURCE is not valid JSON; rebuild the provider and rerun."
 mv -f "$TEMP_REFERENCE" "$REFERENCE_DEST"
 printf 'wrote %s\n' "$REFERENCE_DEST"

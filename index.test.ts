@@ -335,15 +335,23 @@ describe("native plan bridge: approve", () => {
 		]);
 	});
 
-	test("a fresh execution never carries notes and a second decision is busy", async () => {
+	test("a fresh execution refuses notes, and a settled review is stale", async () => {
 		const { dir, file } = await makePlan();
 		const harness = createHarness(dir);
 		harness.setPending("native-1");
 		harness.request("native-1", file, "PLAN");
 
-		expect(await harness.approval().approve({ choice: "execute", role: "slow" }, "ignored")).toEqual({ ok: true });
+		// The provider refuses this pair too; accepting it here would drop the
+		// notes after OMP already took the decision.
+		expect(await harness.approval().approve({ choice: "execute", role: "slow" }, "ignored")).toEqual({
+			ok: false,
+			code: "invalid",
+		});
+		expect(harness.resolutions).toEqual([]);
+		expect(await harness.approval().approve({ choice: "execute", role: "slow" })).toEqual({ ok: true });
 		expect(harness.messages).toEqual([]);
-		expect(await harness.approval().approve({ choice: "compact", role: "slow" })).toEqual({ ok: false, code: "busy" });
+		// The record settled; another POST is closed for good, not retryable.
+		expect(await harness.approval().approve({ choice: "compact", role: "slow" })).toEqual({ ok: false, code: "stale" });
 		expect(harness.resolutions).toHaveLength(1);
 	});
 
@@ -438,7 +446,8 @@ describe("native plan bridge: approve", () => {
 			harness.setPending("native-1");
 			harness.request("native-1", path.join(file, "nested.md"), "PLAN");
 			expect(await harness.approval().approve({ choice: "compact", role: "slow" })).toEqual({ ok: false, code: "failed" });
-			expect(hasWarning(harness) || harness.notifications.length === 0).toBe(true);
+			expect(hasWarning(harness)).toBe(true);
+			expect(harness.notifications.some(item => item.message.includes("could not re-read the plan"))).toBe(true);
 		}
 	});
 
