@@ -45,17 +45,26 @@ Start a new omp session or run `/restart` to load both plugins.
 
 Both plugins run from linked checkouts, so update them from those checkouts and rebuild the provider; there is nothing to upgrade from a registry:
 
+From the bridge checkout, run `git pull --ff-only`. If the provider patch or its base changed, build it in a fresh checkout: set `PROVIDER` to a new, unused absolute path, then run the clone, checkout, patch, and build commands in step 1, skipping its example `export PROVIDER=…` line. Leave the old checkout in place: `git restore .` does not remove the untracked files added by the previous patch.
+
+After the new build succeeds, refresh the OpenUI reference and repoint the provider link:
+
 ```sh
-git -C /path/to/omp-plannotator-native pull --ff-only
-# When this repository's patch or its base moves, reset the provider checkout
-# to the base in Version baseline, re-apply the patch and rebuild:
-git -C "$PROVIDER" checkout 0cc668eb
-git -C "$PROVIDER" restore .
-git -C "$PROVIDER" apply /path/to/omp-plannotator-native/patches/plannotator-v0.29.29-omp-plan-review.patch
-(cd "$PROVIDER" && bun install --frozen-lockfile && bun run build:viewer-pin && NODE_ENV=production bun run build:pi)
+bun run install:openui-skill "$PROVIDER" &&
+  omp plugin link "$PROVIDER/apps/pi-extension"
 ```
 
-Restart omp afterwards; the existing links already point at both checkouts. Re-run the two `omp plugin link` commands only if a checkout moved. Do not run `omp plugin upgrade @plannotator/pi-extension` for this install: it replaces the patched link with the stock npm package.
+Restart omp afterwards. Re-link the bridge only if its own checkout moved. Do not run `omp plugin upgrade @plannotator/pi-extension` for this install: it replaces the patched link with the stock npm package.
+
+If the clone, patch or build fails, don't run the refresh or relink commands. If refreshing the reference fails, the shell chain stops before relinking. Do not clean, reset, remove, or move the old provider checkout.
+
+```mermaid
+flowchart LR
+    Build["Patch and build in a fresh checkout"] -->|Succeeded| Refresh["Refresh the browser component reference"]
+    Build -->|Failed| Stop["Stop before relinking"]
+    Refresh -->|Succeeded| Link["Repoint the provider link"]
+    Refresh -->|Failed| Stop
+```
 
 To remove the bridge:
 
