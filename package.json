@@ -9,7 +9,7 @@
     "extensions": ["index.ts"]
   },
   "scripts": {
-    "test": "bun test ./index.test.ts ./scripts/install-openui-skill.test.ts",
+    "test": "bun test ./index.test.ts ./scripts/install.test.ts ./scripts/install-openui-skill.test.ts",
     "install:openui-skill": "bash scripts/install-openui-skill.sh"
   },
   "devDependencies": {

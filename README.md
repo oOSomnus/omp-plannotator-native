@@ -13,66 +13,39 @@ Connects native plan approval in omp (`@oh-my-pi/pi-coding-agent`) to the Planno
 
 ## Installation / update
 
-The browser approval channel needs a Plannotator provider build that carries `omp-plan-approval` (this repository's patch against `v0.29.29`); the stock `@plannotator/pi-extension` only reviews plans and would fall back to the native dialog after the 5-second timeout.
-
-1. Build the patched provider. Run this from the root of this repository and keep `PROVIDER` pointing at the checkout root the later commands use (not at `apps/pi-extension`):
+The browser approval channel needs a Plannotator provider build that carries `omp-plan-approval` (this repository's patch against `v0.29.29`). Prerequisites: omp `19.5.1` and Bun `1.4.5` (the verified versions), plus Git and curl on `PATH`. Install or update both plugins with one command:
 
 ```sh
-export PROVIDER="$HOME/src/plannotator-provider"
-git clone https://github.com/backnotprop/plannotator.git "$PROVIDER"
-git -C "$PROVIDER" checkout 0cc668eb
-git -C "$PROVIDER" apply "$PWD/patches/plannotator-v0.29.29-omp-plan-review.patch"
-(cd "$PROVIDER" && bun install --frozen-lockfile && bun run build:viewer-pin && NODE_ENV=production bun run build:pi)
+installer=$(curl -fsSL https://raw.githubusercontent.com/oOSomnus/omp-plannotator-native/main/install.sh) && bash -c "$installer"
 ```
 
-2. Still in this repository, install the OpenUI skill and link both plugins:
+The command clones this repository, builds the patched provider in a fresh checkout, installs the pinned OpenUI skill and component reference, then links both plugins. The provider is reused until its upstream commit or patch changes, and bridge copies are cached per commit; both stay under `${XDG_DATA_HOME:-$HOME/.local/share}/omp-plannotator-native`. A failed preparation links nothing, so the previous install keeps working; if a link step fails, rerun the command.
 
-```sh
-bun run install:openui-skill "$PROVIDER"
-omp plugin link "$PROVIDER/apps/pi-extension"
-omp plugin link "$PWD"
-```
+Rerun the same command to update. When a run ends with `Installed. Restart OMP or run /restart.`, start a new omp session or run `/restart`.
 
-`install:openui-skill` downloads the official OpenUI skill at its pinned revision into `skills/openui` and copies the build's component reference to `.openui-standard-library.json`; both are git-ignored and only needed for the preview.
-
-Without the patched provider, do not add this bridge: native `/plan-review` opens no page, and the request ends in the 5-second provider warning. The stock extension keeps its own workflow, where `/plannotator-plan-mode` shows the plan in the browser and Approve returns to the terminal:
-
-```sh
-omp plugin install @plannotator/pi-extension
-```
-
-Start a new omp session or run `/restart` to load both plugins.
-
-Both plugins run from linked checkouts, so update them from those checkouts and rebuild the provider; there is nothing to upgrade from a registry:
-
-From the bridge checkout, run `git pull --ff-only`. If the provider patch or its base changed, build it in a fresh checkout: set `PROVIDER` to a new, unused absolute path, then run the clone, checkout, patch, and build commands in step 1, skipping its example `export PROVIDER=…` line. Leave the old checkout in place: `git restore .` does not remove the untracked files added by the previous patch.
-
-After the new build succeeds, refresh the OpenUI reference and repoint the provider link:
-
-```sh
-bun run install:openui-skill "$PROVIDER" &&
-  omp plugin link "$PROVIDER/apps/pi-extension"
-```
-
-Restart omp afterwards. Re-link the bridge only if its own checkout moved. Do not run `omp plugin upgrade @plannotator/pi-extension` for this install: it replaces the patched link with the stock npm package.
-
-If the clone, patch or build fails, don't run the refresh or relink commands. If refreshing the reference fails, the shell chain stops before relinking. Do not clean, reset, remove, or move the old provider checkout.
+The stock `@plannotator/pi-extension` keeps its own workflow: `/plannotator-plan-mode` shows the plan in the browser and Approve returns to the terminal, but a decision never reaches omp's native plan flow. Do not add it alongside this bridge, and do not run `omp plugin upgrade @plannotator/pi-extension`: that replaces the patched link with the stock npm package.
 
 ```mermaid
 flowchart LR
-    Build["Patch and build in a fresh checkout"] -->|Succeeded| Refresh["Refresh the browser component reference"]
-    Build -->|Failed| Stop["Stop before relinking"]
-    Refresh -->|Succeeded| Link["Repoint the provider link"]
-    Refresh -->|Failed| Stop
+    Run["Run the install or update command"] --> Provider["Reuse or build the patched Plannotator"]
+    Provider -->|Failed| Stop["Exit; the current links stay"]
+    Provider --> Prepare["Prepare the bridge and OpenUI"]
+    Prepare -->|Failed| Stop
+    Prepare -->|Succeeded| Link["Relink both OMP plugins"]
+    Link -->|Both succeeded| Restart["Restart OMP"]
+    Link -->|Failed| Retry["Keep the build; rerun the command"]
 ```
 
-To remove the bridge:
+To remove the bridge, unlink both plugins:
 
 ```sh
 omp plugin uninstall omp-plannotator-native
+omp plugin uninstall @plannotator/pi-extension
 ```
 
-Manual fallback: copy only `index.ts` to `$HOME/.omp/agent/extensions/omp-plannotator-native/index.ts` (or the matching `~/.omp/profiles/<name>/agent` directory). A manual copy is independent of this repository and is not updated by `omp plugin upgrade`. Use one installation method at a time: when migrating from a manual copy, remove or disable the old extension entry before enabling the plugin, or the same plan is reviewed twice.
+Unlinking does not delete the completed builds or cached bridge copies under `${XDG_DATA_HOME:-$HOME/.local/share}/omp-plannotator-native`; remove that directory only after both plugins are uninstalled.
+
+If you previously copied `index.ts` into `~/.omp/agent/extensions/` (or a profile's matching directory), disable or remove that copy before installing: two active copies review every plan twice.
 
 ## Version baseline
 
